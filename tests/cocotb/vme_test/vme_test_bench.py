@@ -309,6 +309,8 @@ _MM_IMPLS = [
     "vtfmm_bf16_mt8",
     "vtfmm_mt0",
     "vtfmm_mt8",
+    "vtfmm_fflags_of",
+    "vtfmm_fflags_nv",
 ]
 _MM_SYMBOLS = [
     "mm_a",
@@ -320,6 +322,7 @@ _MM_SYMBOLS = [
     "mm_tk",
     "mm_init_mode",
     "mm_impl",
+    "mm_fflags",
 ] + _MM_IMPLS
 
 
@@ -1568,15 +1571,46 @@ async def vme_mset_vtmmu_sequence_test(fixture):
     Tests sequence: msetmtype (SEW16, altfmt=1), msettn, msettm, msettk, vtzero,
     vector operand moves, and vtmmu matrix multiplies to verify decoding,
     mtype CSR retirement, tile zeroing, and tile matrix accumulation.
+
+    Reads back the 4×4 result matrix and verifies each element equals 18.
     """
     r = runfiles.Create()
     elf_path = r.Rlocation(
         "coralnpu_hw/tests/cocotb/vme_test/vme_mset_vtmmu_sequence_test.elf"
     )
-    await fixture.load_elf_and_lookup_symbols(elf_path, [])
+    await fixture.load_elf_and_lookup_symbols(elf_path, ["result_matrix"])
     await fixture.run_to_halt()
 
     assert not fixture.fault(), "Core faulted unexpectedly"
+
+    # Read back the 4×4 result matrix (16 int32 elements)
+    result_data = await fixture.read("result_matrix", 64)  # 16 * 4 bytes = 64 bytes
+
+    # Parse as 16 int32 values
+    import struct
+    result_matrix = struct.unpack('<16I', result_data)
+
+    # Verify each element equals 18
+    all_pass = True
+    for i in range(4):
+        for j in range(4):
+            idx = i * 4 + j
+            actual = result_matrix[idx]
+            expected = 18
+            if actual != expected:
+                print(f"MISMATCH at row={i} col={j}: expected={expected}, actual={actual}")
+                all_pass = False
+
+    if all_pass:
+        print(f"✓ All 16 elements of 4×4 matrix verified = 18")
+
+    # Print the matrix for reference (always, for debugging)
+    print("Result matrix:")
+    for i in range(4):
+        row = [result_matrix[i*4 + j] for j in range(4)]
+        print(f"  Row {i}: {row}")
+
+    assert all_pass, "Result matrix verification failed"
 
 
 @coralflow_test
@@ -1937,3 +1971,27 @@ async def vme_rvvi_v0_writeback_test(fixture):
 
 if __name__ == "__main__":
     coralflow_main()
+
+
+@coralflow_test
+async def vme_fflags_test(fixture):
+    """vtfmm must raise fflags through the VME FT compare-and-commit path.
+
+    ft_of: max finite fp32 times 2.0 overflows. ft_nv: 0 times +inf is invalid.
+    mm_fflags is the fflags register read back after the matmul, so a zero
+    means the flag was dropped somewhere between the adder and fcsr.
+    """
+    await _load_matmul_fixture(fixture)
+    for impl, expect in (("vtfmm_fflags_of", 0x4), ("vtfmm_fflags_nv", 0x10)):
+        await fixture.write_word("mm_tm", MM_DIM)
+        await fixture.write_word("mm_tn", MM_DIM)
+        await fixture.write_word("mm_tk", 1)
+        await fixture.write_word("mm_init_mode", 0)
+        await fixture.write_word("mm_fflags", 0)
+        await fixture.write_ptr("mm_impl", impl)
+        await fixture.run_to_halt(timeout_cycles=100000)
+        got = await fixture.read_word("mm_fflags")
+        assert got & expect, (
+            f"{impl}: expected fflags bit 0x{expect:x}, got 0x{got:x}"
+        )
+        logging.info(f"[VME fflags] {impl} fflags=0x{got:x}")

@@ -23,6 +23,13 @@ module zvt_pe_array (
   writeData,
   fpexpVld,
   fpexp,
+`ifdef VME_FT_ON
+  ftPass,
+  ftGrp,
+  ftSlot,
+  ftFpexp,
+  ftExpGrp,
+`endif
   fpexpRdy,
   peRtVld,
 `ifdef RVVI_ON
@@ -56,6 +63,18 @@ module zvt_pe_array (
   // floating-point status
   output logic                              fpexpVld;
   output RVFEXP_t                           fpexp;
+`ifdef VME_FT_ON
+  output logic [`NUM_BLK-1:0]                             ftPass;
+  output logic [`NUM_BLK-1:0][$clog2(`PROCESS_DELAY)-1:0] ftGrp;
+  output logic [`NUM_BLK-1:0][1:0]                        ftSlot;
+  // each block's OF/NV for the write on its ports this cycle (not reduced
+  // across blocks: blocks 0..3 write on different cycles)
+  output RVFEXP_t [`NUM_BLK-1:0]                          ftFpexp;
+  // groups each block is expected to produce for the instruction currently
+  // at the issue view. Stable while that instruction is being issued, so
+  // zvt_ft can tell when the oldest instruction is fully checked.
+  output logic [`NUM_BLK-1:0][$clog2(`PROCESS_DELAY+1)-1:0] ftExpGrp;
+`endif
   input  logic                              fpexpRdy;
   // retiring informaiton
   output logic [`NUM_BLK-1:0]               peRtVld;
@@ -182,6 +201,9 @@ module zvt_pe_array (
   logic [$clog2(`TE):0]                       tmsub1, tnsub1;
   logic [$clog2(`PROCESS_DELAY)-1:0]          cnt, cntMax00, cntMax10;
   logic                                       cntEn, cntCr;
+`ifdef VME_FT_ON
+  logic                                       pass;   // 0 = first copy, 1 = second
+`endif
   logic                                       vaHiActive, vbHiActive;
   logic                                       pipeLaEn, pipeHa0En, pipeHa1En, pipeLbEn, pipeHb0En, pipeHb1En;
   logic                                       pipeLaVld, pipeHa0Vld, pipeHa1Vld, pipeLbVld, pipeHb0Vld, pipeHb1Vld;
@@ -196,7 +218,11 @@ module zvt_pe_array (
   always_comb begin
     hitRaw = 'b0;
     for (int i=1;i<=ADDERPIPENUM;i++) begin
-      hitRaw = hitRaw ||(cnt == 'b0) && 
+      hitRaw = hitRaw ||(cnt == 'b0) &&
+`ifdef VME_FT_ON
+                         !pass &&
+`endif
+                        
                          mulbulkTagOutVld[0][i] &&
                         (mulbulkTagOut[0][i].readMtIdx == peCmd[0].dst_index[4:1]) &&
                         (mulbulkTagOut[0][i].readMtId == 'b0);
@@ -208,14 +234,31 @@ module zvt_pe_array (
   assign peCmdRdy = {4{canStart && cntCr}};
 
   // counter
+`ifdef VME_FT_ON
+  // cnt moves to the next group only after its second copy has issued.
+  cdffr #(.T(logic [$clog2(`PROCESS_DELAY)-1:0]))
+  counter (.q(cnt), .clk(clk), .rst_n(rst_n), .e(cntEn && pass), .c(cntEn && cntCr), .d(cnt+($clog2(`PROCESS_DELAY))'('d1)));
+`else
   cdffr #(.T(logic [$clog2(`PROCESS_DELAY)-1:0]))
   counter (.q(cnt), .clk(clk), .rst_n(rst_n), .e(cntEn), .c(cntCr), .d(cnt+($clog2(`PROCESS_DELAY))'('d1)));
+`endif
   
   assign tmsub1   = peCmd[0].tm - 'd1;
   assign tnsub1   = peCmd[0].vl - 'd1;
   assign cntMax00 = tmsub1[$clog2(`TE)-1] ? ($clog2(`PROCESS_DELAY))'(`PROCESS_DELAY-1) : tmsub1[$clog2(`TE/2)-1:$clog2(`TE/2*`COMPRATIO)];
+`ifdef VME_FT_ON
+  // Interleaved duplication: each group is issued twice, back to back
+  // (g0p0 g0p1 g1p0 ...). cnt advances on the second copy, pass flips
+  // every cycle. 04-vme-ft-design.md §4.1 part 1.
+  logic passNext;
+  assign passNext = cntEn ? ~pass : pass;
+  cdffr #(.T(logic)) regPass (.q(pass), .clk(clk), .rst_n(rst_n), .e(cntEn), .c(flush), .d(passNext));
+  assign cntCr    = pass && (cnt == cntMax00);
+  assign cntEn    = canStart && blkCmdRdy[0] && !flush;
+`else
   assign cntCr    = cnt == cntMax00;
   assign cntEn    = canStart && blkCmdRdy[0];
+`endif
 
   // block 1
   assign vbHiActive = tnsub1[$clog2(`TE)-1];
@@ -242,6 +285,19 @@ module zvt_pe_array (
   assign vaInfoHi.readMtId   = cnt;
   assign vaInfoLo.lastUopVld = cntCr;
   assign vaInfoHi.lastUopVld = cntCr;
+`ifdef VME_FT_ON
+  // Slot of the instruction being issued. One slot is enough for stage 1:
+  // the next instruction cannot start until this one has popped (M3 moves
+  // the pop to the check). The field is carried so the compare point can
+  // tell instructions apart once that changes.
+  logic [1:0] ftSlotCnt, ftSlotNext;
+  assign ftSlotNext = (canStart && cntCr) ? ftSlotCnt + 2'd1 : ftSlotCnt;
+  cdffr #(.T(logic[1:0])) regFtSlot (.q(ftSlotCnt), .clk(clk), .rst_n(rst_n), .e(1'b1), .c(flush), .d(ftSlotNext));
+  assign vaInfoLo.ftPass = pass;
+  assign vaInfoHi.ftPass = pass;
+  assign vaInfoLo.ftSlot = ftSlotCnt;
+  assign vaInfoHi.ftSlot = ftSlotCnt;
+`endif
 
   always_comb begin
     vaInfoLo.op      = INTMUL;
@@ -319,9 +375,18 @@ module zvt_pe_array (
   edff #(.T(PEVAINFO_t)) regLaData  (.q(vaInfoLoD1), .clk(clk), .rst_n(rst_n), .e(pipeLaEn ), .d(vaInfoLo));
   edff #(.T(PEVAINFO_t)) regHa0Data (.q(vaInfoHiD1), .clk(clk), .rst_n(rst_n), .e(pipeHa0En), .d(vaInfoHi));
   edff #(.T(PEVAINFO_t)) regHa1Data (.q(vaInfoHiD2), .clk(clk), .rst_n(rst_n), .e(pipeHa1En), .d(vaInfoHiD1));
+`ifdef VME_FT_ON
+  // Capture B on every issue. The original cnt==0/1 gating would feed block
+  // 3's first copy the previous instruction's B, and it also removes the
+  // common mode of both copies sharing one captured B.
+  edff #(.T(PEVBINFO_t)) regLbData  (.q(vbInfoLoD1), .clk(clk), .rst_n(rst_n), .e(pipeLbEn ), .d(vbInfoLo));
+  edff #(.T(PEVBINFO_t)) regHb0Data (.q(vbInfoHiD1), .clk(clk), .rst_n(rst_n), .e(pipeHb0En), .d(vbInfoHi));
+  edff #(.T(PEVBINFO_t)) regHb1Data (.q(vbInfoHiD2), .clk(clk), .rst_n(rst_n), .e(pipeHb1En), .d(vbInfoHiD1));
+`else
   edff #(.T(PEVBINFO_t)) regLbData  (.q(vbInfoLoD1), .clk(clk), .rst_n(rst_n), .e(pipeLbEn  && (cnt=='d0)), .d(vbInfoLo));
   edff #(.T(PEVBINFO_t)) regHb0Data (.q(vbInfoHiD1), .clk(clk), .rst_n(rst_n), .e(pipeHb0En && (cnt=='d0)), .d(vbInfoHi));
   edff #(.T(PEVBINFO_t)) regHb1Data (.q(vbInfoHiD2), .clk(clk), .rst_n(rst_n), .e(pipeHb1En && (cnt=='d1)), .d(vbInfoHiD1));
+`endif
 
   // Block Command
   assign blkCmdVld[0] = canStart   && blkCmdRdy[0];
@@ -337,10 +402,23 @@ module zvt_pe_array (
   assign blkCmd[2].vbInfo = vbInfoLoD1;
   assign blkCmd[3].vaInfo = vaInfoHiD2;
   assign blkCmd[3].vbInfo = vbInfoHiD2;
+`ifdef VME_FT_ON
+  // Expected groups per block, so zvt_ft can tell when the oldest instruction
+  // is fully checked. block 0 always works; block 1 only when tn > TE/2;
+  // blocks 2 and 3 only when tm > TE/2, and then for cntMax10+1 groups.
+  localparam logic [$clog2(`PROCESS_DELAY+1)-1:0] FT_GRP_W = $clog2(`PROCESS_DELAY+1);
+  assign ftExpGrp[0] = FT_GRP_W'(cntMax00) + FT_GRP_W'(1);
+  assign ftExpGrp[1] = vbHiActive ? FT_GRP_W'(cntMax00) + FT_GRP_W'(1) : '0;
+  assign ftExpGrp[2] = vaHiActive ? FT_GRP_W'(cntMax10) + FT_GRP_W'(1) : '0;
+  assign ftExpGrp[3] = (vaHiActive && vbHiActive) ? FT_GRP_W'(cntMax10) + FT_GRP_W'(1) : '0;
+`endif
 
 // pe block
   logic    [`NUM_BLK-1:0] fpexpBlkVld;
   RVFEXP_t [`NUM_BLK-1:0] fpexpBlk;
+`ifdef VME_FT_ON
+  assign ftFpexp = fpexpBlk;
+`endif
   logic    [`NUM_BLK-1:0] blkBusy;
 
   for(genvar i=0; i<`NUM_BLK; i++) begin: peBlkID
@@ -369,6 +447,11 @@ module zvt_pe_array (
       .writeData        (writeData[i]),  
       .fpexpVld         (fpexpBlkVld[i]),
       .fpexp            (fpexpBlk[i]),
+    `ifdef VME_FT_ON
+      .ftPass           (ftPass[i]),
+      .ftGrp            (ftGrp[i]),
+      .ftSlot           (ftSlot[i]),
+    `endif
       .fpexpRdy         (fpexpRdy),
       .blkRtVld         (peRtVld[i]),
     `ifdef RVVI_ON

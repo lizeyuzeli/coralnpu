@@ -73,6 +73,8 @@ exports_files(
         "Zvt/zvt_pe_mulbulk.sv",
         "Zvt/zvt_pe_mulbulk_fp_lane.sv",
         "Zvt/zvt_pe_mulbulk_int_lane.sv",
+        "Zvt/zvt_ft_rs.sv",
+        "Zvt/zvt_ft.sv",
         "rvv.svh",
         "rvv_backend.sv",
         "rvv_backend_alu.sv",

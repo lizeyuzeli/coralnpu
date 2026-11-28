@@ -303,6 +303,12 @@ __attribute__((used, retain)) void vtfmm_mt8() { RunFpCase<8>(); }
 // When null (standalone UVM co-simulation), main() executes the full suite.
 void (*volatile mm_impl)() __attribute__((section(".data"))) = nullptr;
 
+// Keeps the harness-only entry points below live: the linker would otherwise
+// drop them, since only the cocotb harness calls them, through mm_impl.
+extern "C" void vtfmm_fflags_of();
+extern "C" void vtfmm_fflags_nv();
+void (*const mm_fflags_anchors[])() = {vtfmm_fflags_of, vtfmm_fflags_nv};
+
 __attribute__((noinline, optimize("Os"))) static void RunStandaloneSuite() {
   // 1. Int8 matmul inputs (includes values >= 128 to exercise signed vs unsigned).
   for (uint32_t i = 0; i < 4 * TE; i++) {
@@ -447,4 +453,37 @@ int main(int argc, char **argv) {
     RunStandaloneSuite();
   }
   return 0;
+}
+
+// -----------------------------------------------------------------------------
+// fflags check for the VME fault-tolerance path (05 M2).
+//
+// The harness reads mm_fflags after a run. The two cases below force one
+// exception each, so a single number distinguishes "reported", "reported the
+// wrong flag" and "reported nothing".
+// -----------------------------------------------------------------------------
+volatile uint32_t mm_fflags __attribute__((section(".data"))) = 0;
+
+// Overflow: max finite fp32 times 2.0 overflows to infinity.
+__attribute__((used, retain)) void vtfmm_fflags_of() {
+  mm_a[0] = 0xFF; mm_a[1] = 0xFF; mm_a[2] = 0x7F; mm_a[3] = 0x7F;  // 0x7F7FFFFF
+  mm_b[0] = 0x00; mm_b[1] = 0x00; mm_b[2] = 0x00; mm_b[3] = 0x40;  // 0x40000000
+  for (uint32_t i = 4; i < TE * 4; i++) { mm_a[i] = 0; mm_b[i] = 0; }
+  asm volatile("fsflags zero, zero");
+  RunFpCase<0>();
+  uint32_t fflags;
+  asm volatile("frflags %0" : "=r"(fflags));
+  mm_fflags = fflags;
+}
+
+// Invalid: 0 times +inf. The other products are exact, so no other flag.
+__attribute__((used, retain)) void vtfmm_fflags_nv() {
+  mm_a[0] = 0x00; mm_a[1] = 0x00; mm_a[2] = 0x80; mm_a[3] = 0x7F;  // +inf
+  mm_b[0] = 0x00; mm_b[1] = 0x00; mm_b[2] = 0x00; mm_b[3] = 0x00;  // 0
+  for (uint32_t i = 4; i < TE * 4; i++) { mm_a[i] = 0; mm_b[i] = 0; }
+  asm volatile("fsflags zero, zero");
+  RunFpCase<0>();
+  uint32_t fflags;
+  asm volatile("frflags %0" : "=r"(fflags));
+  mm_fflags = fflags;
 }

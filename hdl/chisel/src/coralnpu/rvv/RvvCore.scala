@@ -800,6 +800,8 @@ class RvvCoreWrapper(p: Parameters)
   addResource("hdl/verilog/rvv/inc/rvv_backend.svh")
   addResource("hdl/verilog/rvv/inc/rvv_backend_falu.svh")
   addResource("hdl/verilog/rvv/inc/rvv_backend_sva.svh")
+  // VME FT macro defaults; included again from rvv_backend.sv under VME_FT_ON
+  if (p.enableVme) { addResource("hdl/verilog/rvv/inc/rvv_backend_vme_ft.svh") }
   addResource("hdl/verilog/rvv/inc/rvv_backend_alu.svh")
   addResource("hdl/verilog/rvv/inc/rvv_backend_dispatch.svh")
   addResource("hdl/verilog/rvv/inc/rvv_backend_div.svh")
@@ -974,6 +976,8 @@ class RvvCoreWrapper(p: Parameters)
     addResource("hdl/verilog/rvv/design/Zvt/zvt_pe_mulbulk.sv")
     addResource("hdl/verilog/rvv/design/Zvt/zvt_pe_mulbulk_fp_lane.sv")
     addResource("hdl/verilog/rvv/design/Zvt/zvt_pe_mulbulk_int_lane.sv")
+    addResource("hdl/verilog/rvv/design/Zvt/zvt_ft_rs.sv") // VME FT RS
+    addResource("hdl/verilog/rvv/design/Zvt/zvt_ft.sv")
   }
   setInline("rvv_config.svh", if (p.xlen == 64) "`define XLEN_64 1\n" else "")
   setInline("RvvCoreWrapper.sv", GenerateCoreShimSource(p))

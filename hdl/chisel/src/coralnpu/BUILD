@@ -183,6 +183,8 @@ chisel_library(
         "//hdl/verilog/rvv/design:Zvt/zvt_pe_mulbulk.sv",
         "//hdl/verilog/rvv/design:Zvt/zvt_pe_mulbulk_fp_lane.sv",
         "//hdl/verilog/rvv/design:Zvt/zvt_pe_mulbulk_int_lane.sv",
+        "//hdl/verilog/rvv/design:Zvt/zvt_ft_rs.sv",
+        "//hdl/verilog/rvv/design:Zvt/zvt_ft.sv",
         "//hdl/verilog/rvv/design:rvv_backend_falu_unit.sv",
         "//hdl/verilog/rvv/design:rvv_backend_falu.sv",
         "//hdl/verilog/rvv/design:rvv_backend.sv",
@@ -248,6 +250,7 @@ chisel_library(
         "//hdl/verilog/rvv/inc:rvv_backend_opcode.svh",
         "//hdl/verilog/rvv/inc:rvv_backend_pmtrdt.svh",
         "//hdl/verilog/rvv/inc:rvv_backend_sva.svh",
+        "//hdl/verilog/rvv/inc:rvv_backend_vme_ft.svh",
     ],
     deps = [
         ":coralnpu_base",

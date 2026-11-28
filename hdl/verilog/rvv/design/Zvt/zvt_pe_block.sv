@@ -23,6 +23,11 @@ module zvt_pe_block (
   writeData,  
   fpexpVld,
   fpexp,
+`ifdef VME_FT_ON
+  ftPass,
+  ftGrp,
+  ftSlot,
+`endif
   fpexpRdy,
   blkRtVld,
 `ifdef RVVI_ON
@@ -60,6 +65,12 @@ module zvt_pe_block (
   // floating-point status
   output logic                                              fpexpVld;
   output RVFEXP_t                                           fpexp;
+`ifdef VME_FT_ON
+  // which copy/group/slot the write ports belong to, for the compare
+  output logic                                              ftPass;
+  output logic [$clog2(`PROCESS_DELAY)-1:0]                 ftGrp;
+  output logic [1:0]                                        ftSlot;
+`endif
   input  logic                                              fpexpRdy;
   // retiring informaiton
   output logic                                              blkRtVld;
@@ -95,6 +106,10 @@ module zvt_pe_block (
   assign mulbulkTagIn.readMtIdx  = blkCmd.vaInfo.readMtIdx;
   assign mulbulkTagIn.readMtId   = blkCmd.vaInfo.readMtId;
   assign mulbulkTagIn.lastUopVld = blkCmd.vaInfo.lastUopVld;
+`ifdef VME_FT_ON
+  assign mulbulkTagIn.ftPass = blkCmd.vaInfo.ftPass;
+  assign mulbulkTagIn.ftSlot = blkCmd.vaInfo.ftSlot;
+`endif
 
   // instance mul+bulk-normalization
   //
@@ -294,6 +309,10 @@ module zvt_pe_block (
   assign adderTagIn.writeMtIdx = mulbulkCmd.tag.readMtIdx;
   assign adderTagIn.writeMtId  = mulbulkCmd.tag.readMtId;
   assign adderTagIn.lastUopVld = mulbulkCmd.tag.lastUopVld;
+`ifdef VME_FT_ON
+  assign adderTagIn.ftPass  = mulbulkCmd.tag.ftPass;
+  assign adderTagIn.ftSlot  = mulbulkCmd.tag.ftSlot;
+`endif
 
   // adder
   for(genvar i=0; i<`TE/2*`COMPRATIO; i++) begin: adderRow
@@ -373,8 +392,17 @@ module zvt_pe_block (
     end
   end
 
+`ifdef VME_FT_ON
+  // The backpressure here stalls only this block's adder, and blocks 1-3
+  // have no stall path into their skew registers, so a stall drops groups.
+  // FT reports the flags of the committed elements once, at the check
+  // (04 §4.1 part 2), so the adder never stalls.
+  assign fpexpVld    = 1'b0;
+  assign adderResRdy = 1'b1;
+`else
   assign fpexpVld    = |fpexp;
-  assign adderResRdy = !fpexpVld || fpexpRdy; 
+  assign adderResRdy = !fpexpVld || fpexpRdy;
+`endif
 
 // write Mt
   always_comb begin
@@ -403,6 +431,13 @@ module zvt_pe_block (
 
   // retire
   assign blkRtVld         = adderResVld[0][0] && adderResTag.lastUopVld;
+`ifdef VME_FT_ON
+  // Carried from the issue through the mul and adder pipelines, so they
+  // describe exactly the group whose write is on the ports this cycle.
+  assign ftPass = adderResTag.ftPass;
+  assign ftGrp  = adderResTag.writeMtId;
+  assign ftSlot = adderResTag.ftSlot;
+`endif
 `ifdef RVVI_ON
   assign blkRtInfo.uop_pc = adderResVld[0][0] ? adderResTag.uop_pc : 'b0;
   assign blkRtInfo.mtIdx  = adderResVld[0][0] ? adderResTag.writeMtIdx : 'b0;

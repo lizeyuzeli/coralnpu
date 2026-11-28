@@ -5,6 +5,9 @@
 module zvt_ctrl (
   clk,
   rst_n,
+`ifdef VME_FT_ON
+  ftInFlight,
+`endif
   uopVld,
   uop,
   uopRdy,
@@ -49,7 +52,10 @@ module zvt_ctrl (
 // interface signals
   input  logic                      clk;
   input  logic                      rst_n;
-  // 
+`ifdef VME_FT_ON
+  input  logic                      ftInFlight;
+`endif
+  //
   input  logic    [`ZVT_LMUL-1:0]   uopVld;
   input  ZVT_RS_t [`ZVT_LMUL-1:0]   uop;
   output logic    [`ZVT_LMUL-1:0]   uopRdy;
@@ -140,7 +146,13 @@ module zvt_ctrl (
 
   // dispatch to PE
   always_comb begin
+`ifdef VME_FT_ON
+    // M3 diagnostic: block new PE from starting when another PE is in flight
+    // This prevents same instruction from being executed twice when RS cannot advance
+    peCmdVld = {(`ZVT_LMUL-1)'(0), isPe[0] && rtCmdRdy && !ftInFlight};
+`else
     peCmdVld = {(`ZVT_LMUL-1)'(0), isPe[0] && rtCmdRdy};
+`endif
     for(int i=1; i<`ZVT_LMUL; i++) peCmdVld[i] = peCmdVld[i-1] && isPe[i];
   end  
   
@@ -691,8 +703,9 @@ module zvt_ctrl (
     endcase
   end
 
-  // retire cmd information 
-  assign rtCmdVld         = isPe[0] ? &(peCmdVld&peCmdRdy) : !isMv2Rvv & uopVld[0] & uopRdy[0] & uop[0].last_uop_valid;
+  // retire cmd information
+  // Keep original behavior for now - synchronization needs deeper investigation
+  assign rtCmdVld = isPe[0] ? &(peCmdVld&peCmdRdy) : !isMv2Rvv & uopVld[0] & uopRdy[0] & uop[0].last_uop_valid;
 `ifdef TB_SUPPORT
   assign rtCmd.inst_pc    = uop[0].uop_pc;
 `endif

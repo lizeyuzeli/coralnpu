@@ -158,6 +158,62 @@ verilator_cocotb_model(
     ],
 )
 
+# VME FT stage 1 (05 M1): same as vme_core_mini_axi_model plus the dedicated RS.
+# -DVME_FT_RS_DEPTH=<n> overrides the default of 12.
+verilator_cocotb_model(
+    name = "vme_core_mini_axi_ft_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    trace = False,
+    verilog_source = "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+    deps = [
+        "//hdl/verilog:sram_backdoor",
+    ],
+)
+
+# VME FT + injection hooks (04 §4.3 compile combination 3). With no
+# +VME_FT_INJ_* plusargs it must behave exactly like vme_core_mini_axi_ft_model.
+verilator_cocotb_model(
+    name = "vme_core_mini_axi_ft_inject_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_INJECT_ON",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    trace = False,
+    verilog_source = "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+    deps = [
+        "//hdl/verilog:sram_backdoor",
+    ],
+)
+
+# Same with the RS at depth 8 (04 §4.3 compile combination 4).
+verilator_cocotb_model(
+    name = "vme_core_mini_axi_ft_d8_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_RS_DEPTH=8",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    trace = False,
+    verilog_source = "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+    deps = [
+        "//hdl/verilog:sram_backdoor",
+    ],
+)
+
 vcs_cocotb_model(
     name = "core_mini_axi_vcs_model",
     build_args = VCS_BUILD_ARGS,

@@ -25,6 +25,7 @@ exports_files(
         "rvv_backend_opcode.svh",
         "rvv_backend_pmtrdt.svh",
         "rvv_backend_sva.svh",
+        "rvv_backend_vme_ft.svh",
     ],
     visibility = ["//visibility:public"],
 )

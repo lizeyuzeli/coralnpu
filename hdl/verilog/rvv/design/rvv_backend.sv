@@ -6,6 +6,12 @@
 `include "rvv_backend_sva.svh"
 `endif
 
+`ifdef VME_FT_ON
+`ifndef HDL_VERILOG_RVV_INC_RVV_BACKEND_VME_FT_SVH
+`include "rvv_backend_vme_ft.svh"
+`endif
+`endif
+
 module rvv_backend
 (
     clk,
@@ -830,6 +836,41 @@ module rvv_backend
   `endif
 
   `ifdef ZVT_ON
+  `ifdef VME_FT_ON
+    // VME FT: dedicated RS (05 M1, pass-through → M3 decoupled).
+    // iss: PE instruction ready AND no in-flight PE -> issue N entries
+    // rel: oldest instruction passed check -> release N entries (zvt_ft_rel)
+    // misc_pop: misc instruction (pop [0] only, not a full PE instruction)
+    logic                   zvt_rs_pe_pop;
+    logic                   zvt_ft_rel;
+    logic                   zvt_ft_inflight;
+
+    assign zvt_rs_pe_pop = &pop_zvt2rs;
+
+    zvt_ft_rs #(
+        .T              (ZVT_RS_t),
+        .M              (`NUM_DP_UOP),
+        .N              (`ZVT_LMUL),
+        .DEPTH          (`VME_FT_RS_DEPTH)
+    ) u_zvt_rs (
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .push           (rs_valid_dp2zvt),
+        .pushRdy        (),
+        .datain         (rs_dp2zvt),
+        .almost_full    (zvt_rs_almost_full),
+        .issue_vld      (uop_valid_rs2zvt),
+        .issue_data     (uop_rs2zvt),
+        .iss            (zvt_rs_pe_pop & !zvt_ft_inflight),
+        .rel            (zvt_ft_rel),
+        .misc_pop       (pop_zvt2rs[0] & !zvt_rs_pe_pop),
+        .rollback       (1'b0),
+        .clear          (trap_flush_rvv)
+    );
+
+    assign fifo_almost_empty_rs2zvt = ~uop_valid_rs2zvt;
+    assign rs_ready_zvt2dp          = ~zvt_rs_almost_full;
+  `else
     // ZVT RS
     multi_fifo #(
         .T              (ZVT_RS_t),
@@ -862,6 +903,7 @@ module rvv_backend
     );
 
     assign rs_ready_zvt2dp  = ~zvt_rs_almost_full;
+  `endif // VME_FT_ON
   `endif
 
     // LSU RS pop logic
@@ -1135,6 +1177,10 @@ module rvv_backend
       .fpexpVld                     (zvtFpexpVld),
       .fpexp                        (zvtFpexp),
       .fpexpRdy                     (zvtFpexpRdy),
+    `ifdef VME_FT_ON
+      .ftRel                        (zvt_ft_rel),
+      .ftInFlight                   (zvt_ft_inflight),
+    `endif
       .flush                        (trap_flush_rvv),
       .zvtBusy                      (zvtBusy)
     );

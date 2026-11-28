@@ -69,6 +69,159 @@ coralflow_test(
     ],
 )
 
+# VME FT stage 1 (05 M1): the 20 official cases on the dedicated RS, wired
+# pass-through so the result must match the upstream run.
+coralflow_test(
+    name = "vme_test_ft",
+    size = "large",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_altfmt_test",
+        ":vme_decode_test",
+        ":vme_load_store_test",
+        ":vme_matmul_test",
+        ":vme_mset_test",
+        ":vme_mset_vtmmu_sequence_test",
+        ":vme_mstatus_ms_test",
+        ":vme_mtwiden_test",
+        ":vme_rvvi_mtype_retire_test",
+        ":vme_rvvi_v0_writeback_test",
+        ":vme_transpose_test",
+        ":vme_vset_mtype_reset_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    shard_count = 4,
+    targets = ["verilator"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# FT + injection hooks, nothing injected: same results as vme_test_ft.
+coralflow_test(
+    name = "vme_test_ft_inject",
+    size = "large",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_altfmt_test",
+        ":vme_decode_test",
+        ":vme_load_store_test",
+        ":vme_matmul_test",
+        ":vme_mset_test",
+        ":vme_mset_vtmmu_sequence_test",
+        ":vme_mstatus_ms_test",
+        ":vme_mtwiden_test",
+        ":vme_rvvi_mtype_retire_test",
+        ":vme_rvvi_v0_writeback_test",
+        ":vme_transpose_test",
+        ":vme_vset_mtype_reset_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    shard_count = 4,
+    targets = ["verilator"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_inject_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# Detection self-test (M2, no retry yet): flip one bit of the first copy of
+# the 3rd block-0 write. Expected: the test FAILS with a large mismatch, the
+# log shows inject followed by mismatch. Manual only; inspect the log.
+coralflow_test(
+    name = "vme_test_ft_inj_p0",
+    size = "large",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_altfmt_test",
+        ":vme_decode_test",
+        ":vme_load_store_test",
+        ":vme_matmul_test",
+        ":vme_mset_test",
+        ":vme_mset_vtmmu_sequence_test",
+        ":vme_mstatus_ms_test",
+        ":vme_mtwiden_test",
+        ":vme_rvvi_mtype_retire_test",
+        ":vme_rvvi_v0_writeback_test",
+        ":vme_transpose_test",
+        ":vme_vset_mtype_reset_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    test_args = ["+VME_FT_INJ_SITE=p0", "+VME_FT_INJ_N=3"],
+    testcases = ["vme_matmul_int8_test"],
+    targets = ["verilator"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_inject_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# Same at the second copy.
+coralflow_test(
+    name = "vme_test_ft_inj_p1",
+    size = "large",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_altfmt_test",
+        ":vme_decode_test",
+        ":vme_load_store_test",
+        ":vme_matmul_test",
+        ":vme_mset_test",
+        ":vme_mset_vtmmu_sequence_test",
+        ":vme_mstatus_ms_test",
+        ":vme_mtwiden_test",
+        ":vme_rvvi_mtype_retire_test",
+        ":vme_rvvi_v0_writeback_test",
+        ":vme_transpose_test",
+        ":vme_vset_mtype_reset_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    test_args = ["+VME_FT_INJ_SITE=p1", "+VME_FT_INJ_N=3"],
+    testcases = ["vme_matmul_int8_test"],
+    targets = ["verilator"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_inject_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# Same on the depth-8 RS.
+coralflow_test(
+    name = "vme_test_ft_d8",
+    size = "large",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_altfmt_test",
+        ":vme_decode_test",
+        ":vme_load_store_test",
+        ":vme_matmul_test",
+        ":vme_mset_test",
+        ":vme_mset_vtmmu_sequence_test",
+        ":vme_mstatus_ms_test",
+        ":vme_mtwiden_test",
+        ":vme_rvvi_mtype_retire_test",
+        ":vme_rvvi_v0_writeback_test",
+        ":vme_transpose_test",
+        ":vme_vset_mtype_reset_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    shard_count = 4,
+    tags = ["manual"],
+    targets = ["verilator"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_d8_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
 coralflow_test(
     name = "vme_rvvi_retire_test",
     size = "medium",

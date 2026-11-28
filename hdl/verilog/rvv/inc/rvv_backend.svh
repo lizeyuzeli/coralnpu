@@ -709,6 +709,10 @@ typedef struct packed {
   logic [$clog2(`NUM_MT)-1:0]                   readMtIdx; 
   logic [$clog2(`PROCESS_DELAY)-1:0]            readMtId;        
   logic                                         lastUopVld;
+`ifdef VME_FT_ON
+  logic                                         ftPass;
+  logic [1:0]                                   ftSlot;
+`endif
 } PEVAINFO_t;
 
 typedef struct packed {
@@ -732,6 +736,10 @@ typedef struct packed {
   logic [$clog2(`NUM_MT)-1:0]                   readMtIdx; 
   logic [$clog2(`PROCESS_DELAY)-1:0]            readMtId;
   logic                                         lastUopVld;
+`ifdef VME_FT_ON
+  logic                                         ftPass;   // 0 = first copy, 1 = second
+  logic [1:0]                                   ftSlot;   // instruction slot
+`endif
 } MULBULKTAG_t;
 
 typedef struct packed {
@@ -749,6 +757,10 @@ typedef struct packed {
   logic [$clog2(`NUM_MT)-1:0]                         writeMtIdx;
   logic [$clog2(`PROCESS_DELAY)-1:0]                  writeMtId;
   logic                                               lastUopVld;
+`ifdef VME_FT_ON
+  logic                                               ftPass;
+  logic [1:0]                                         ftSlot;
+`endif
 } ADDERTAG_t;
 
 typedef struct packed {
