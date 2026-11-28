@@ -29,6 +29,9 @@ module zvt (
 `ifdef VME_FT_ON
   ftRel,
   ftInFlight,
+  ftRollback,
+  vmeFtTrap,
+  vmeFtTrapTag,
 `endif
   flush,
   zvtBusy
@@ -66,6 +69,11 @@ module zvt (
   output logic                    ftRel;
   // PE instruction in flight (issued but not yet released) -> block new PE issue
   output logic                    ftInFlight;
+  // rollback pulse to RS (M4)
+  output logic                    ftRollback;
+  // trap: retry exhausted (M4)
+  output logic                      vmeFtTrap;
+  output logic [`ROB_TAG_WIDTH-1:0] vmeFtTrapTag;
 `endif
   // control&status
   input  logic                    flush;
@@ -183,6 +191,16 @@ module zvt (
   assign uop_lsu2vme_rdy = ~vmelsuresAfull;
   assign vmelsuresVld    = ~vmelsuresAempty;
 
+`ifdef VME_FT_ON
+  // M4: Avoid duplicate push on rollback/retry. PE instruction stays in rtCmd
+  // during retry, so we gate push if rtCmd queue already has a PE instruction.
+  logic rtCmdVld_gated;
+
+  // Allow PE push only if rtCmd queue is empty or head is not PE (first issue).
+  // On retry, vmeRtCmd.isPe is true, so we don't push again.
+  assign rtCmdVld_gated = rtCmdVld && (!rtCmd.isPe || !vmeRtCmdVld || !vmeRtCmd.isPe);
+`endif
+
   multi_fifo #(
     .T            (UOP_VME2LSU_t),
     .M            (1),
@@ -282,15 +300,20 @@ module zvt (
     .T            (VME_RTCMD_t),
     .M            (1),
     .N            (1),
-    .DEPTH        (8),       
+    .DEPTH        (8),
     .ASYNC_RSTN   (1'b1)
   ) rtCmdRs (
     .clk          (clk),
     .rst_n        (rst_n),
+  `ifdef VME_FT_ON
+    // M4: Gate PE push to avoid duplicate on retry (04 §4.1 ③)
+    .push         (rtCmdVld_gated),
+  `else
     .push         (rtCmdVld),
+  `endif
     .datain       (rtCmd),
     .pushRdy      (rtCmdRdy),
-    .pop          (vmeRtCmdPop),   
+    .pop          (vmeRtCmdPop),
     .dataout      (vmeRtCmd),
     .full         (),
     .almost_full  (),
@@ -323,7 +346,8 @@ module zvt (
   always_ff @(posedge clk) begin
     if (rst_n) begin
       // Log rtCmd push (all instructions entering retire queue)
-      if (rtCmdVld && rtCmdRdy) begin
+      // M4: Use rtCmdVld_gated to show actual push events
+      if (rtCmdVld_gated && rtCmdRdy) begin
         $display("[VME_RT_PUSH] %0t PC=0x%0h isPe=%b rob_tag=%0d",
                  $time, rtCmd.inst_pc, rtCmd.isPe, rtCmd.rob_tag);
       end
@@ -690,6 +714,10 @@ module zvt (
   logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_SUBTILE)-1:0] ft_mt_sub;
   logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE*8-1:0]      ft_mt_data;
 
+  // M4: rollback state machine signals
+  logic ft_mismatch, ft_trap;
+  logic ft_rollback;  // pulse to clear done mask and RS offset
+
   zvt_ft u_zvt_ft (
     .clk          (clk),
     .rst_n        (rst_n),
@@ -712,11 +740,89 @@ module zvt (
     .ft_mt_o      (ft_cmt_mt),
     .ft_sub_o     (ft_cmt_sub),
     .ft_data_o    (ft_cmt_data),
-    .ft_mismatch_o()
+    .ft_mismatch_o(ft_mismatch),
+    .rollback_i   (ft_rollback),
+    .ft_trap_o    (ft_trap),
+    .ft_trap_tag_o(vmeFtTrapTag),
+    .rob_tag_i    (vmeRtCmd.rob_tag)
   );
 
   assign ftRel = ft_pass && (pe_inflight_cnt > 0);
   assign ftInFlight = pe_inflight_cnt > 0;
+  assign ftRollback = ft_rollback;  // from state machine to rvv_backend -> RS
+
+  // M4: Rollback state machine (04 §4.1 part 4)
+  // On mismatch: stop issue -> drain PE pipeline (~10 cycles) -> wait for pending
+  // retire -> rollback pulse -> retry. On trap: wait for flush.
+  typedef enum logic [1:0] {
+    FT_IDLE     = 2'b00,  // normal operation
+    FT_DRAIN    = 2'b01,  // draining PE pipeline after mismatch
+    FT_ROLLBACK = 2'b10,  // rollback pulse (1 cycle)
+    FT_TRAP     = 2'b11   // trap, wait for flush
+  } ft_state_t;
+
+  ft_state_t ft_state;
+  logic [3:0] drain_cnt;  // count drain cycles (max 15, need ~10)
+
+  assign vmeFtTrap = (ft_state == FT_TRAP);
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n || flush) begin
+      ft_state     <= FT_IDLE;
+      drain_cnt    <= '0;
+      ft_rollback  <= 1'b0;
+    end else begin
+      ft_rollback <= 1'b0;  // default: pulse only in ROLLBACK state
+      case (ft_state)
+        FT_IDLE: begin
+          if (ft_trap) begin
+            ft_state <= FT_TRAP;
+          end else if (ft_mismatch) begin
+            ft_state  <= FT_DRAIN;
+            drain_cnt <= '0;
+          end
+        end
+        FT_DRAIN: begin
+          drain_cnt <= drain_cnt + 1'b1;
+          // Wait for PE pipeline drain AND any pending retire to complete
+          if (drain_cnt >= 4'd10 && !pe_pending_retire) begin
+            ft_state <= FT_ROLLBACK;
+          end
+        end
+        FT_ROLLBACK: begin
+          ft_rollback <= 1'b1;  // pulse to zvt_ft and RS
+          ft_state    <= FT_IDLE;
+        end
+        FT_TRAP: begin
+          // wait for flush (handled by !rst_n || flush above)
+        end
+      endcase
+    end
+  end
+
+`ifndef SYNTHESIS
+  always_ff @(posedge clk) begin
+    if (rst_n && !flush) begin
+      if (ft_mismatch && ft_state == FT_IDLE)
+        $display("[VME_FT_ROLLBACK] %0t MISMATCH detected, entering DRAIN", $time);
+      if (ft_state == FT_ROLLBACK)
+        $display("[VME_FT_ROLLBACK] %0t ROLLBACK pulse, returning to IDLE", $time);
+      if (ft_trap && ft_state == FT_IDLE)
+        $display("[VME_FT_TRAP] %0t TRAP rob_tag=%0d", $time, vmeFtTrapTag);
+      // M4: Log mtInfo clear on rollback
+      if (mtInfo_clear && ft_rollback)
+        $display("[VME_FT_MTINFO_CLEAR] %0t Clearing mtInfo FIFOs on rollback (pe_pending_retire=%b)", $time, pe_pending_retire);
+
+      // Log pending retire waits in DRAIN
+      if (ft_state == FT_DRAIN && drain_cnt >= 4'd10 && pe_pending_retire)
+        $display("[VME_FT_DRAIN_WAIT] %0t Waiting for pending retire before rollback", $time);
+
+      // Assertion: mtInfo clear 时不应有 pending retire
+      if (mtInfo_clear && ft_rollback && pe_pending_retire)
+        $error("[VME_FT_ASSERT] %0t mtInfo clear with pending retire, may lose older records", $time);
+    end
+  end
+`endif
 
   // Write-port mux. The array's raw write is never committed as-is: it goes
   // through zvt_ft and comes back one cycle later as the checked write
@@ -747,9 +853,34 @@ module zvt (
   // res info queue of each block
   MT_INFO_t [`NUM_BLK-1:0] mtInfo;
   logic     [`NUM_BLK-1:0] mtInfoRdy;
-  logic     [`NUM_BLK-1:0] mtRtInfoVld;  
+  logic     [`NUM_BLK-1:0] mtRtInfoVld;
   MT_INFO_t [`NUM_BLK-1:0] mtRtInfo;
   logic     [`NUM_BLK-1:0] mtInfoAempty;
+
+`ifdef VME_FT_ON
+  // M4: Clear mtInfo FIFOs on rollback to discard failed attempt's records
+  // Track pending retires: ft_pass but not yet retired
+  logic mtInfo_clear;
+  logic pe_pending_retire;  // PE instruction passed but awaiting retire handshake
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n || flush)
+      pe_pending_retire <= 1'b0;
+    else begin
+      // Set on ft_pass, clear on actual retire handshake (uses vmeRtCmdD1, not queue head)
+      // Handle same-cycle: old retire + new ft_pass
+      case ({ft_pass, vmeRtVld && vmeRtRdy && vmeRtCmdD1.isPe})
+        2'b00: pe_pending_retire <= pe_pending_retire;  // no change
+        2'b01: pe_pending_retire <= 1'b0;                // retire only
+        2'b10: pe_pending_retire <= 1'b1;                // ft_pass only
+        2'b11: pe_pending_retire <= 1'b1;                // both: new pending
+      endcase
+    end
+  end
+
+  // Only clear mtInfo after pending retire completes (safe with backpressure)
+  assign mtInfo_clear = flush || (ft_rollback && !pe_pending_retire);
+`endif
 
   for (genvar i=0; i<`NUM_BLK; i++) begin
     assign mtInfo[i].Vld        = blkRtVld[i] || miscRtVldD1;
@@ -776,8 +907,8 @@ module zvt (
       .rst_n        (rst_n),
       .push         (mtInfo[i].Vld),
       .datain       (mtInfo[i]),
-      .pushRdy      (mtInfoRdy[i]),      
-      .pop          (vmeRtVld&vmeRtRdy),  
+      .pushRdy      (mtInfoRdy[i]),
+      .pop          (vmeRtVld&vmeRtRdy),
       .dataout      (mtRtInfo[i]),
       .full         (),
       .almost_full  (),
@@ -787,7 +918,12 @@ module zvt (
       .wptr         (),
       .rptr         (),
       .entry_count  (),
+    `ifdef VME_FT_ON
+      // M4: Clear on rollback to discard failed attempt's mtInfo (04 §4.1 ③)
+      .clear        (mtInfo_clear)
+    `else
       .clear        (flush)
+    `endif
     );
 
     assign mtRtInfoVld[i] = ~mtInfoAempty[i];
@@ -875,6 +1011,9 @@ module zvt (
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n || flush) begin
+      pe_inflight_cnt <= 0;
+    end else if (ft_rollback) begin
+      // M4: on rollback, clear count so instruction can re-issue
       pe_inflight_cnt <= 0;
     end else begin
       // Increment on issue, decrement on release (ft_pass)

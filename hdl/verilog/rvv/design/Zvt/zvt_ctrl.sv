@@ -705,6 +705,9 @@ module zvt_ctrl (
 
   // retire cmd information
   // Keep original behavior for now - synchronization needs deeper investigation
+  // M4: Under VME_FT_ON, PE instructions push to rtCmd on first issue only.
+  // On rollback/retry, the PE instruction stays in rtCmd (not popped yet),
+  // so we don't push again. This avoids duplicate push.
   assign rtCmdVld = isPe[0] ? &(peCmdVld&peCmdRdy) : !isMv2Rvv & uopVld[0] & uopRdy[0] & uop[0].last_uop_valid;
 `ifdef TB_SUPPORT
   assign rtCmd.inst_pc    = uop[0].uop_pc;

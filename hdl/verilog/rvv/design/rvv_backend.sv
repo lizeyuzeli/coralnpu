@@ -84,12 +84,20 @@ module rvv_backend
     ft_trap_valid_o,
     ft_trap_data_o,
 `endif
+`ifdef VME_FT_ON
+    vme_ft_trap_valid_o,
+    vme_ft_trap_rob_tag_o,
+`endif
 
     rvv_idle
 );
 `ifdef RVV_FT_ON
     output  logic                                 ft_trap_valid_o;
     output  RVVInstruction                        ft_trap_data_o;
+`endif
+`ifdef VME_FT_ON
+    output  logic                                 vme_ft_trap_valid_o;
+    output  logic [`ROB_TAG_WIDTH-1:0]            vme_ft_trap_rob_tag_o;
 `endif
 // global signal
     input   logic                                 clk;
@@ -837,13 +845,17 @@ module rvv_backend
 
   `ifdef ZVT_ON
   `ifdef VME_FT_ON
-    // VME FT: dedicated RS (05 M1, pass-through → M3 decoupled).
+    // VME FT: dedicated RS (05 M1, pass-through → M3 decoupled → M4 rollback).
     // iss: PE instruction ready AND no in-flight PE -> issue N entries
     // rel: oldest instruction passed check -> release N entries (zvt_ft_rel)
     // misc_pop: misc instruction (pop [0] only, not a full PE instruction)
+    // rollback: mismatch detected, clear RS offset to retry (M4)
     logic                   zvt_rs_pe_pop;
     logic                   zvt_ft_rel;
     logic                   zvt_ft_inflight;
+    logic                   zvt_ft_rollback;
+    logic                   vme_ft_trap;
+    logic [`ROB_TAG_WIDTH-1:0] vme_ft_trap_tag;
 
     assign zvt_rs_pe_pop = &pop_zvt2rs;
 
@@ -864,7 +876,7 @@ module rvv_backend
         .iss            (zvt_rs_pe_pop & !zvt_ft_inflight),
         .rel            (zvt_ft_rel),
         .misc_pop       (pop_zvt2rs[0] & !zvt_rs_pe_pop),
-        .rollback       (1'b0),
+        .rollback       (zvt_ft_rollback),
         .clear          (trap_flush_rvv)
     );
 
@@ -1180,10 +1192,24 @@ module rvv_backend
     `ifdef VME_FT_ON
       .ftRel                        (zvt_ft_rel),
       .ftInFlight                   (zvt_ft_inflight),
+      .ftRollback                   (zvt_ft_rollback),
+      .vmeFtTrap                    (vme_ft_trap),
+      .vmeFtTrapTag                 (vme_ft_trap_tag),
     `endif
       .flush                        (trap_flush_rvv),
       .zvtBusy                      (zvtBusy)
     );
+
+    // M4: VME FT trap outputs
+    assign vme_ft_trap_valid_o = vme_ft_trap;
+    assign vme_ft_trap_rob_tag_o = vme_ft_trap_tag;
+
+`ifndef SYNTHESIS
+    always_ff @(posedge clk) begin
+      if (rst_n && vme_ft_trap)
+        $display("[VME_FT_TRAP_BACKEND] %0t trap rob_tag=%0d", $time, vme_ft_trap_tag);
+    end
+`endif
    `endif
 
     // LSU remap

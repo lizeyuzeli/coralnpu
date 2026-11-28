@@ -63,7 +63,15 @@ module zvt_ft (
   output logic ft_pass_o,
 
   // a check found a mismatch; the rest of that instruction is squashed
-  output logic ft_mismatch_o
+  output logic ft_mismatch_o,
+
+  // rollback command: clear done mask but keep dupBuf for the failing instruction
+  input  logic rollback_i,
+
+  // trap: retry exhausted for the oldest instruction
+  output logic                      ft_trap_o,
+  output logic [`ROB_TAG_WIDTH-1:0] ft_trap_tag_o,
+  input  logic [`ROB_TAG_WIDTH-1:0] rob_tag_i  // rob_tag of oldest instruction
 );
 
   localparam NB  = `NUM_BLK;
@@ -175,6 +183,26 @@ module zvt_ft (
   assign ft_squash_set = |blk_bad;
   assign ft_mismatch_o = ft_squash_set;
 
+  // --- retry counter and trap generation (M4) ---------------------------
+  localparam RETRY_MAX = `VME_FT_RETRY_MAX;
+  localparam RETRY_W = $clog2(RETRY_MAX + 2);  // +2 to hold max+1 for comparison
+  logic [RETRY_W-1:0] retry_cnt;
+  logic               retry_exhausted;
+
+  assign retry_exhausted = (retry_cnt >= RETRY_MAX);
+  assign ft_trap_o = ft_squash_set && retry_exhausted;
+  assign ft_trap_tag_o = rob_tag_i;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n || flush) begin
+      retry_cnt <= '0;
+    end else if (inst_complete) begin
+      retry_cnt <= '0;  // success, reset for next instruction
+    end else if (ft_squash_set && !retry_exhausted) begin
+      retry_cnt <= retry_cnt + 1'b1;  // mismatch, increment
+    end
+  end
+
   // --- done mask, one bit per byte of the current instruction ----------
   logic [NB-1:0][NG-1:0][NP-1:0][NBY-1:0] done;
   logic [NB-1:0][NG-1:0][NP-1:0][NBY-1:0] done_next;
@@ -204,13 +232,15 @@ module zvt_ft (
       had_data <= 1'b0;
     else if (inst_complete)
       had_data <= 1'b0;  // Priority: clear on complete even if new p0 arrives
+    else if (rollback_i)
+      had_data <= 1'b0;  // M4: clear on rollback, wait for retry
     else if (|cap_p0)
       had_data <= 1'b1;
   end
 
-  // M3: Completion requires all expected groups fully compared (both p0 and p1 arrived and matched)
-  // Mismatch must block ftPass until rollback/retry logic is implemented in M4.
-  assign inst_complete = !ft_squash && blk_complete_simple && (&(~db_vld)) && had_data;
+  // M4: Completion requires all expected groups fully compared (both p0 and p1 arrived and matched)
+  // Mismatch blocks ftPass until retry succeeds; trap exhaustion also blocks pass.
+  assign inst_complete = !ft_squash && !retry_exhausted && blk_complete_simple && (&(~db_vld)) && had_data;
   assign ft_pass_o = inst_complete;
 
 `ifndef SYNTHESIS
@@ -257,22 +287,42 @@ module zvt_ft (
 `endif
 
   // --- delayed write ----------------------------------------------------
+  // M4: Commit at int32 element granularity (4 bytes) to avoid partial writes
+  // on mismatch. An element commits only when all 4 bytes match and are not done.
+  localparam ELEM_BYTES = 4;  // int32 element size
+  localparam NUM_ELEM = NBY / ELEM_BYTES;  // elements per port
+
   logic                                            commit_vld;
   logic [NB-1:0][NP-1:0][NBY-1:0]                  cmt_wen;
   logic [NB-1:0][NP-1:0][$clog2(`NUM_MT)-1:0]      cmt_mt;
   logic [NB-1:0][NP-1:0][$clog2(`NUM_SUBTILE)-1:0] cmt_sub;
   logic [NB-1:0][NP-1:0][NBY*8-1:0]                cmt_data;
+  logic [NB-1:0][NP-1:0][NUM_ELEM-1:0]             elem_ok;  // per-element match
 
   always_comb begin
+    // Check if each element (4 consecutive bytes) is fully matched
+    for (int b = 0; b < NB; b++)
+      for (int p = 0; p < NP; p++)
+        for (int e = 0; e < NUM_ELEM; e++) begin
+          elem_ok[b][p][e] = 1'b1;
+          for (int i = 0; i < ELEM_BYTES; i++) begin
+            automatic int k = e * ELEM_BYTES + i;
+            if (!byte_ok[b][p][k] || done[b][db_grp[b]][p][k])
+              elem_ok[b][p][e] = 1'b0;
+          end
+        end
+
+    // Commit all bytes of matched elements atomically
     cmt_wen  = '0;
     cmt_mt   = db_mt;
     cmt_sub  = db_sub;
     cmt_data = db_data;
     for (int b = 0; b < NB; b++)
       for (int p = 0; p < NP; p++)
-        for (int k = 0; k < NBY; k++)
-          if (byte_ok[b][p][k] && !done[b][db_grp[b]][p][k] && !ft_squash)
-            cmt_wen[b][p][k] = 1'b1;
+        for (int e = 0; e < NUM_ELEM; e++)
+          if (elem_ok[b][p][e] && !ft_squash)
+            for (int i = 0; i < ELEM_BYTES; i++)
+              cmt_wen[b][p][e*ELEM_BYTES+i] = 1'b1;
   end
 
   always_ff @(posedge clk or negedge rst_n) begin
@@ -288,6 +338,26 @@ module zvt_ft (
     end
   end
   assign pe_sel_o = commit_vld;
+
+`ifndef SYNTHESIS
+  // M4: Debug element-level commits to track 128 vs 156 bytes issue
+  always_ff @(posedge clk) begin
+    if (rst_n && !flush && (|cmt_wen)) begin
+      for (int b = 0; b < NB; b++)
+        for (int p = 0; p < NP; p++)
+          for (int e = 0; e < NUM_ELEM; e++)
+            if (elem_ok[b][p][e] && !ft_squash) begin
+              automatic int byte_cnt = 0;
+              for (int i = 0; i < ELEM_BYTES; i++)
+                if (cmt_wen[b][p][e*ELEM_BYTES+i]) byte_cnt++;
+              if (byte_cnt > 0)
+                $display("[VME_FT_COMMIT] %0t blk=%0d port=%0d elem=%0d bytes=%0d mt=%0d sub=%0d data=0x%08x grp=%0d slot=%0d",
+                         $time, b, p, e, byte_cnt, db_mt[b][p], db_sub[b][p],
+                         db_data[b][p][(e*ELEM_BYTES)*8 +: 32], db_grp[b], db_slot[b]);
+            end
+    end
+  end
+`endif
 
   // --- floating-point flags ---------------------------------------------
   // A block's flags are reported when its two copies compare equal. A group
@@ -318,22 +388,37 @@ module zvt_ft (
   assign ft_fpexp_o     = fpexp_acc;
 
   // --- done / squash state ----------------------------------------------
+  // M4: Update done at element granularity to match commit granularity
   always_comb begin
     done_next = done;
     for (int b = 0; b < NB; b++)
       for (int p = 0; p < NP; p++)
-        for (int k = 0; k < NBY; k++)
-          if (byte_ok[b][p][k] && !ft_squash)
-            done_next[b][db_grp[b]][p][k] = 1'b1;
+        for (int e = 0; e < NUM_ELEM; e++)
+          if (elem_ok[b][p][e] && !ft_squash)
+            for (int i = 0; i < ELEM_BYTES; i++)
+              done_next[b][db_grp[b]][p][e*ELEM_BYTES+i] = 1'b1;
   end
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n || flush) begin
       done      <= '0;
       ft_squash <= 1'b0;
-    end else if (inst_complete) begin
-      done      <= '0;           // instruction done, start fresh
+    end else if (ft_pass_o) begin
+      // M4: Clear done when instruction passes (releases from RS), so next
+      // instruction starts with clean done mask.
+      done      <= '0;
       ft_squash <= 1'b0;
+  `ifndef SYNTHESIS
+      $display("[VME_FT_DONE_CLEAR] %0t ft_pass clears done for next instruction", $time);
+  `endif
+    end else if (rollback_i) begin
+      // M4: On rollback, preserve done for already-committed elements (04 §4.1 ②).
+      // This avoids re-writing successfully committed elements on retry.
+      // Note: done is NOT cleared here, only ft_squash.
+      ft_squash <= 1'b0;         // clear squash to allow retry
+  `ifndef SYNTHESIS
+      $display("[VME_FT_ROLLBACK_DONE] %0t rollback preserves done mask", $time);
+  `endif
     end else begin
       done      <= done_next;
       if (ft_squash_set) ft_squash <= 1'b1;

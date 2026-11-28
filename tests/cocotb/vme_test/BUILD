@@ -13,8 +13,13 @@
 # limitations under the License.
 
 load("@coralnpu_hw//third_party/python:requirements.bzl", "requirement")
+load("//rules:coco_tb.bzl", "cocotb_test_suite", "verilator_cocotb_model")
 load("//rules:coralflow_test.bzl", "coralflow_test")
 load("//rules:coralnpu_v2.bzl", "coralnpu_v2_binary")
+load(
+    "//tests/cocotb:build_defs.bzl",
+    "VERILATOR_BUILD_ARGS",
+)
 
 VME_TEST_TESTCASES = [
     "vme_mset_csr_test",
@@ -192,6 +197,47 @@ coralflow_test(
     ],
 )
 
+# M4: directed test for rollback/retry with vme_mset_vtmmu_sequence_test.
+# Inject once at p1 N=1 (first valid write of first instruction).
+coralflow_test(
+    name = "vme_test_ft_inj_mset_seq",
+    size = "large",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_mset_vtmmu_sequence_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    test_args = ["+VME_FT_INJ_SITE=p1", "+VME_FT_INJ_N=1"],
+    testcases = ["vme_mset_vtmmu_sequence_test"],
+    targets = ["verilator"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_inject_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# M4: backpressure test - inject on second instruction, trigger backpressure on first ft_rel
+coralflow_test(
+    name = "vme_test_ft_inj_mset_seq_bp",
+    size = "large",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_mset_vtmmu_sequence_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    test_args = ["+VME_FT_INJ_SITE=p1", "+VME_FT_INJ_N=3", "+VME_FT_BP_START=1", "+VME_FT_BP_DURATION=25"],
+    testcases = ["vme_mset_vtmmu_sequence_test"],
+    targets = ["verilator"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_inject_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
 # Same on the depth-8 RS.
 coralflow_test(
     name = "vme_test_ft_d8",
@@ -321,3 +367,121 @@ coralnpu_v2_binary(
     srcs = ["vme_scalar_tile_stall_test.S"],
     crt = False,
 )
+
+# zvt module-level retire backpressure test
+verilator_cocotb_model(
+    name = "zvt_retire_backpressure_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DVME_FT_ON",
+        "-DTB_SUPPORT",
+    ],
+    hdl_toplevel = "zvt_retire_backpressure_wrapper",
+    trace = False,
+    verilog_sources = [
+        "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+        ":zvt_uop_driver.sv",
+        ":zvt_retire_backpressure_wrapper.sv",
+    ],
+    vlt_tpl = ":zvt_backpressure.vlt",
+    deps = [],
+)
+
+# zvt model with fault injection enabled
+verilator_cocotb_model(
+    name = "zvt_retire_backpressure_inject_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_INJECT_ON",
+        "-DTB_SUPPORT",
+    ],
+    hdl_toplevel = "zvt_retire_backpressure_wrapper",
+    trace = False,
+    verilog_sources = [
+        "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+        ":zvt_uop_driver.sv",
+        ":zvt_retire_backpressure_wrapper.sv",
+    ],
+    vlt_tpl = ":zvt_backpressure.vlt",
+    deps = [],
+)
+
+# BEGIN_TESTCASES_FOR_zvt_retire_backpressure_test
+ZVT_RETIRE_BACKPRESSURE_TESTCASES = [
+    "zvt_retire_backpressure_single_vtmmu",
+]
+# END_TESTCASES_FOR_zvt_retire_backpressure_test
+
+cocotb_test_suite(
+    name = "zvt_retire_backpressure_test",
+    simulators = ["verilator"],
+    testcases = ZVT_RETIRE_BACKPRESSURE_TESTCASES,
+    testcases_vname = "ZVT_RETIRE_BACKPRESSURE_TESTCASES",
+    tests_kwargs = {
+        "hdl_toplevel": "zvt_retire_backpressure_wrapper",
+        "waves": False,
+        "seed": "42",
+        "test_module": ["zvt_retire_backpressure_test.py"],
+        "deps": [
+            "@bazel_tools//tools/python/runfiles",
+        ],
+        "size": "medium",
+    },
+    verilator_model = ":zvt_retire_backpressure_model",
+)
+
+# BEGIN_TESTCASES_FOR_zvt_dual_insn_test
+ZVT_DUAL_INSN_TESTCASES = [
+    "zvt_dual_insn_mismatch_test",
+]
+# END_TESTCASES_FOR_zvt_dual_insn_test
+
+cocotb_test_suite(
+    name = "zvt_dual_insn_test",
+    simulators = ["verilator"],
+    testcases = ZVT_DUAL_INSN_TESTCASES,
+    testcases_vname = "ZVT_DUAL_INSN_TESTCASES",
+    tests_kwargs = {
+        "hdl_toplevel": "zvt_retire_backpressure_wrapper",
+        "waves": False,
+        "seed": "42",
+        "test_module": ["zvt_dual_insn_refmodel_test.py"],
+        "test_args": [
+            "+VME_FT_INJ_SITE=p1",
+            "+VME_FT_INJ_N=3",
+        ],
+        "deps": [
+            "@bazel_tools//tools/python/runfiles",
+        ],
+        "size": "large",
+    },
+    verilator_model = ":zvt_retire_backpressure_inject_model",
+)
+
+# Negative test: N=1 hits first instruction
+cocotb_test_suite(
+    name = "zvt_dual_insn_test_negative",
+    simulators = ["verilator"],
+    testcases = ZVT_DUAL_INSN_TESTCASES,
+    testcases_vname = "ZVT_DUAL_INSN_TESTCASES",
+    tests_kwargs = {
+        "hdl_toplevel": "zvt_retire_backpressure_wrapper",
+        "waves": False,
+        "seed": "42",
+        "test_module": ["zvt_dual_insn_refmodel_test.py"],
+        "test_args": [
+            "+VME_FT_INJ_SITE=p1",
+            "+VME_FT_INJ_N=1",
+        ],
+        "deps": [
+            "@bazel_tools//tools/python/runfiles",
+        ],
+        "size": "large",
+    },
+    verilator_model = ":zvt_retire_backpressure_inject_model",
+)
+
+
