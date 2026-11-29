@@ -28,10 +28,12 @@ module zvt (
   vmeRtRdy,
 `ifdef VME_FT_ON
   ftRel,
-  ftInFlight,
   ftRollback,
   vmeFtTrap,
   vmeFtTrapTag,
+`ifdef VME_FT_INJECT_ON
+  ftG0Strobe,
+`endif
 `endif
   flush,
   zvtBusy
@@ -65,17 +67,18 @@ module zvt (
   output RVFEXP_t                 fpexp;
   input  logic                    fpexpRdy;
 `ifdef VME_FT_ON
-  // oldest instruction fully checked -> release RS entry
-  output logic                    ftRel;
-  // PE instruction in flight (issued but not yet released) -> block new PE issue
-  output logic                    ftInFlight;
-  // rollback pulse to RS (M4)
-  output logic                    ftRollback;
-  // trap: retry exhausted (M4)
+  // to the dedicated RS (05 / 04 §4.1 part 3): the oldest PE instruction
+  // passed its check (free its entries), or rewind the issue view
+  output logic                      ftRel;
+  output logic                      ftRollback;
+  // retries exhausted: one-cycle pulse with the failing instruction's rob_tag
   output logic                      vmeFtTrap;
   output logic [`ROB_TAG_WIDTH-1:0] vmeFtTrapTag;
+`ifdef VME_FT_INJECT_ON
+  output logic                      ftG0Strobe;   // g0p0 accepted (RS injection)
 `endif
-  // control&status
+`endif
+  // control&status  
   input  logic                    flush;
   output logic                    zvtBusy;
 
@@ -95,11 +98,7 @@ module zvt (
   // PE array
   logic [`ZVT_LMUL-1:0] peCmdVld;
   logic [`ZVT_LMUL-1:0] peCmdRdy;
-  logic                 peBusy;
-`ifdef VME_FT_ON
-  // M3: count issued but not yet released PE instructions (RS acting as ROB)
-  logic [$clog2(`ZVT_LMUL+1)-1:0] pe_inflight_cnt;
-`endif
+  logic                 peBusy;  
 `ifdef TB_SUPPORT
   logic [`NUM_BLK-1:0][`PC_WIDTH-1:0]                               peReadPc;
   logic [`NUM_BLK-1:0][`PC_WIDTH-1:0]                               peWritePc;
@@ -130,13 +129,61 @@ module zvt (
   MISC_RTINFO_t              miscRtInfo;
   PE_RTINFO_t [`NUM_BLK-1:0] peRtInfo;
 `endif
+`ifdef VME_FT_ON
+  // FT: retire information comes from the check, not from the array
+  logic [`NUM_BLK-1:0]  peRtVldSrc;
+`ifdef RVVI_ON
+  PE_RTINFO_t [`NUM_BLK-1:0] peRtInfoSrc;
+`endif
+  logic                 ftBusy;       // unchecked PE work in zvt_ft
+  logic                 ftRtPushEn;   // this PE issue is the first one of its instruction
+  logic                 ft_pass;
+  logic                 ft_stop, ft_rollback;
+  logic [1:0]           ft_head_slot;
+  logic                 peFtIssG0;
+  logic [1:0]           peFtIssSlot;
+  logic [`NUM_BLK-1:0][$clog2(`PROCESS_DELAY+1)-1:0] peFtIssExp;
+  logic [`ROB_TAG_WIDTH-1:0]                         peFtIssTag;
+  logic [`PC_WIDTH-1:0]                              peFtIssPc;
+  logic [$clog2(`NUM_MT)-1:0]                        peFtIssTile;
+  logic                                              peFtArrBusy;
+  logic [`NUM_BLK-1:0]                                             peFtPass;
+  logic [`NUM_BLK-1:0][$clog2(`PROCESS_DELAY)-1:0]                 peFtGrp;
+  logic [`NUM_BLK-1:0][1:0]                                        peFtSlot;
+  logic [`NUM_BLK-1:0][1:0]                                        peFtMulSt;
+  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][3:0][1:0]                 peFtAddSt;
+  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE-1:0]        ft_cmt_wen;
+  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_MT)-1:0]      ft_cmt_mt;
+  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_SUBTILE)-1:0] ft_cmt_sub;
+  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE*8-1:0]      ft_cmt_data;
+  logic                                                            ft_pe_sel;
+  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE-1:0]        ft_mt_wen;
+  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_MT)-1:0]      ft_mt_mt;
+  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_SUBTILE)-1:0] ft_mt_sub;
+  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE*8-1:0]      ft_mt_data;
+  logic [`ROB_TAG_WIDTH-1:0]                                       ft_pass_tag;
+  logic [`PC_WIDTH-1:0]                                            ft_pass_pc;
+  logic [$clog2(`NUM_MT)-1:0]                                      ft_pass_tile;
+  logic                                                            ft_mismatch;
+  logic                                                            ft_unit_busy;
+`else
+  logic [`NUM_BLK-1:0]  peRtVldSrc;
+`ifdef RVVI_ON
+  PE_RTINFO_t [`NUM_BLK-1:0] peRtInfoSrc;
+`endif
+  assign peRtVldSrc  = peRtVld;
+`ifdef RVVI_ON
+  assign peRtInfoSrc = peRtInfo;
+`endif
+`endif
 
   // Controller
   zvt_ctrl zvtCtrl (
     .clk              (clk),
     .rst_n            (rst_n),
   `ifdef VME_FT_ON
-    .ftInFlight       (ftInFlight),
+    .flush            (flush),
+    .ftRtPushEn       (ftRtPushEn),
   `endif
     .uopVld           (uopVld),
     .uop              (uop),
@@ -153,9 +200,9 @@ module zvt (
     .peCmdVld         (peCmdVld),
     .peCmdRdy         (peCmdRdy),
   `ifdef VME_FT_ON
-    // M3: peBusy reflects RS occupancy and current issue to prevent misc
-    // instructions from popping while PE instructions are in flight or issuing.
-    .peBusy           (peBusy || (pe_inflight_cnt > 0) || (&uopRdy)),
+    // misc ops wait until every PE instruction is checked and retired into
+    // the queues (04 §4.1 part 5); then the tile ports are theirs
+    .peBusy           (peBusy || (|blkRtVld) || ftBusy),
   `else
     .peBusy           (peBusy || (|blkRtVld)),
   `endif
@@ -190,16 +237,6 @@ module zvt (
   assign uop_vme2lsu_vld = ~vmelsuAempty;
   assign uop_lsu2vme_rdy = ~vmelsuresAfull;
   assign vmelsuresVld    = ~vmelsuresAempty;
-
-`ifdef VME_FT_ON
-  // M4: Avoid duplicate push on rollback/retry. PE instruction stays in rtCmd
-  // during retry, so we gate push if rtCmd queue already has a PE instruction.
-  logic rtCmdVld_gated;
-
-  // Allow PE push only if rtCmd queue is empty or head is not PE (first issue).
-  // On retry, vmeRtCmd.isPe is true, so we don't push again.
-  assign rtCmdVld_gated = rtCmdVld && (!rtCmd.isPe || !vmeRtCmdVld || !vmeRtCmd.isPe);
-`endif
 
   multi_fifo #(
     .T            (UOP_VME2LSU_t),
@@ -269,16 +306,31 @@ module zvt (
     .writeMtIdx   (peWriteMtIdx),
     .writeSubIdx  (peWriteSubIdx),
     .writeData    (peWriteData),
-    .fpexpVld     (fpexpVld),
-    .fpexp        (fpexp),
   `ifdef VME_FT_ON
+    // flags are reported by zvt_ft at the check
+    .fpexpVld     (),
+    .fpexp        (),
+    .fpexpRdy     (1'b1),
     .ftPass       (peFtPass),
     .ftGrp        (peFtGrp),
     .ftSlot       (peFtSlot),
-    .ftFpexp      (peFtFpexp),
-    .ftExpGrp     (peFtExpGrp),
-  `endif
+    .ftMulSt      (peFtMulSt),
+    .ftAddSt      (peFtAddSt),
+    .ftIssG0      (peFtIssG0),
+    .ftIssSlot    (peFtIssSlot),
+    .ftIssExp     (peFtIssExp),
+    .ftIssTag     (peFtIssTag),
+    .ftIssPc      (peFtIssPc),
+    .ftIssTile    (peFtIssTile),
+    .ftArrBusy    (peFtArrBusy),
+    .ftStop       (ft_stop),
+    .ftRollback   (ft_rollback),
+    .ftHeadSlot   (ft_head_slot),
+  `else
+    .fpexpVld     (fpexpVld),
+    .fpexp        (fpexp),
     .fpexpRdy     (fpexpRdy),
+  `endif
     .peRtVld      (peRtVld),
   `ifdef RVVI_ON
     .peRtInfo     (peRtInfo),
@@ -300,20 +352,15 @@ module zvt (
     .T            (VME_RTCMD_t),
     .M            (1),
     .N            (1),
-    .DEPTH        (8),
+    .DEPTH        (8),       
     .ASYNC_RSTN   (1'b1)
   ) rtCmdRs (
     .clk          (clk),
     .rst_n        (rst_n),
-  `ifdef VME_FT_ON
-    // M4: Gate PE push to avoid duplicate on retry (04 §4.1 ③)
-    .push         (rtCmdVld_gated),
-  `else
     .push         (rtCmdVld),
-  `endif
     .datain       (rtCmd),
     .pushRdy      (rtCmdRdy),
-    .pop          (vmeRtCmdPop),
+    .pop          (vmeRtCmdPop),   
     .dataout      (vmeRtCmd),
     .full         (),
     .almost_full  (),
@@ -328,123 +375,32 @@ module zvt (
 
   assign vmeRtCmdVld = ~rtCmdAempty;
 
+`ifdef VME_FT_ON
+  // FT retire: every entry of rtCmd is paired, in order, with one entry of
+  // each mtInfo FIFO, and a PE instruction's mtInfo is pushed only when it
+  // passes its check (failed attempts push nothing, so nothing has to be
+  // cleared on rollback). An instruction retires when its command is at the
+  // head and its four records are there; both are popped on the handshake.
+  // No pulse has to meet anything, so backpressure on vmeRtRdy only delays.
+  assign vmeRtCmdPop   = vmeRtVld && vmeRtRdy;
+  assign vmeRtCmdVldD1 = vmeRtCmdVld;
+  assign vmeRtCmdD1    = vmeRtCmd;
+`else
   always_comb begin
-    if(vmeRtCmdVld)
-    `ifdef VME_FT_ON
-      // M3: PE instruction retires when the oldest instruction passes its check
-      vmeRtCmdPop = vmeRtCmd.isPe ? ft_pass : miscRtVldD1;
-    `else
+    if(vmeRtCmdVld) 
       vmeRtCmdPop = vmeRtCmd.isPe ? blkRtVld[3] : miscRtVldD1;
-    `endif
-    else
+    else 
       vmeRtCmdPop = 'b0;
   end
-
-`ifdef VME_FT_ON
-`ifndef SYNTHESIS
-  // Debug: track retire/release signals and queue state for M3 debugging
-  always_ff @(posedge clk) begin
-    if (rst_n) begin
-      // Log rtCmd push (all instructions entering retire queue)
-      // M4: Use rtCmdVld_gated to show actual push events
-      if (rtCmdVld_gated && rtCmdRdy) begin
-        $display("[VME_RT_PUSH] %0t PC=0x%0h isPe=%b rob_tag=%0d",
-                 $time, rtCmd.inst_pc, rtCmd.isPe, rtCmd.rob_tag);
-      end
-
-      // Log retire attempts with detailed state
-      if (vmeRtCmdVld && vmeRtCmd.isPe) begin
-        $display("[VME_FT_DBG] %0t PC=0x%0h ftPass=%b ftRel=%b vmeRtCmdPop=%b pe_inflight_cnt=%0d rob_tag=%0d",
-                 $time, vmeRtCmd.inst_pc, ft_pass, ftRel, vmeRtCmdPop, pe_inflight_cnt, vmeRtCmd.rob_tag);
-      end
-
-      // Log mtInfo FIFO push events (when PE results arrive)
-      for (int i = 0; i < `NUM_BLK; i++) begin
-        if (mtInfo[i].Vld && mtInfoRdy[i]) begin
-          $display("[VME_MTINFO_PUSH] %0t blk=%0d PC=0x%0h",
-                   $time, i, mtInfo[i].inst_pc);
-        end
-      end
-
-      // Log retirement command and mtInfo readiness state (when cmd valid)
-      if (vmeRtCmdVldD1) begin
-        $display("[VME_RT_STATE] %0t vmeRtCmdVldD1=1 PC=0x%0h tag=%0d mtVld=%b%b%b%b vmeRtVld=%b vmeRtRdy=%b",
-                 $time, vmeRtCmdD1.inst_pc, vmeRtCmdD1.rob_tag,
-                 mtRtInfoVld[3], mtRtInfoVld[2], mtRtInfoVld[1], mtRtInfoVld[0],
-                 vmeRtVld, vmeRtRdy);
-        // Show queue head PC for each valid FIFO
-        for (int i = 0; i < `NUM_BLK; i++) begin
-          if (mtRtInfoVld[i]) begin
-            $display("[VME_RT_STATE]   blk=%0d head_PC=0x%0h", i, mtRtInfo[i].inst_pc);
-          end
-        end
-      end
-
-      // Log actual retirement handshake (the definitive retirement event)
-      if (vmeRtVld && vmeRtRdy) begin
-        $display("[VME_RT_HANDSHAKE] %0t PC=0x%0h rob_tag=%0d isStore=%b RETIRED",
-                 $time, vmeRt.inst_pc, vmeRt.rob_tag, vmeRt.isStore);
-      end
-    end
-  end
-`endif
-`endif
-
+  
   // delay 1 cycle for retiring.
-`ifdef VME_FT_ON
-  // M3: Hold retire command valid until handshake completes (wait for all 4 mtInfo FIFOs)
-  // Fix: command pulse must not expire before all block info arrives
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n || flush)
-      vmeRtCmdVldD1 <= 1'b0;
-    else if (vmeRtCmdPop)
-      vmeRtCmdVldD1 <= 1'b1;  // Set when command pops
-    else if (vmeRtVld && vmeRtRdy)
-      vmeRtCmdVldD1 <= 1'b0;  // Clear after handshake completes
-  end
-
-  // Keep command data until handshake completes
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n || flush)
-      vmeRtCmdD1 <= '0;
-    else if (vmeRtCmdPop)
-      vmeRtCmdD1 <= vmeRtCmd;  // Latch and hold until handshake
-  end
-
-`ifndef SYNTHESIS
-  // Retirement boundary check: prevent vmeRtCmdPop from overwriting pending command
-  // This check is always active in FT simulation to verify correctness
-  always_ff @(posedge clk) begin
-    if (rst_n && !flush) begin
-      // Error: new pop while old command still pending (handshake not completing)
-      if (vmeRtCmdVldD1 && !(vmeRtVld && vmeRtRdy) && vmeRtCmdPop) begin
-        $error("[VME_RT_BOUNDARY_VIOLATION] %0t: vmeRtCmdPop=1 while vmeRtCmdVldD1=1 but handshake not ready (vmeRtVld=%b vmeRtRdy=%b mtVld=%b%b%b%b). Old cmd PC=0x%0h tag=%0d will be overwritten!",
-               $time, vmeRtVld, vmeRtRdy, mtRtInfoVld[3], mtRtInfoVld[2], mtRtInfoVld[1], mtRtInfoVld[0],
-               vmeRtCmdD1.inst_pc, vmeRtCmdD1.rob_tag);
-      end
-      // OK: new pop on same cycle as handshake completes
-      if (vmeRtCmdVldD1 && vmeRtVld && vmeRtRdy && vmeRtCmdPop) begin
-        $display("[VME_RT_BOUNDARY_OK] %0t: vmeRtCmdPop=1 on handshake cycle. Old cmd PC=0x%0h tag=%0d completing, new cmd accepted.",
-                 $time, vmeRtCmdD1.inst_pc, vmeRtCmdD1.rob_tag);
-      end
-      // Diagnostic: report when boundary check logic is active
-      if (vmeRtCmdPop) begin
-        $display("[VME_RT_BOUNDARY_CHECK] %0t: Checking vmeRtCmdPop. vmeRtCmdVldD1=%b vmeRtVld=%b vmeRtRdy=%b",
-                 $time, vmeRtCmdVldD1, vmeRtVld, vmeRtRdy);
-      end
-    end
-  end
-`endif
-
-`else
-  // Original behavior: simple 1-cycle delay
   dff                     regVmeRtCmdVldD1 (.q(vmeRtCmdVldD1), .d(vmeRtCmdPop), .clk(clk), .rst_n(rst_n));
   edff #(.T(VME_RTCMD_t)) regVmeRtCmdD1    (.q(vmeRtCmdD1), .d(vmeRtCmd), .e(vmeRtCmdPop), .clk(clk), .rst_n(rst_n));
 `endif
 
   // register rt valid
   dff regMiscRtVld (.q(miscRtVldD1), .clk(clk), .rst_n(rst_n), .d(miscRtVld));
-  dff regBlk0RtVld (.q(blkRtVld[0]), .clk(clk), .rst_n(rst_n), .d(peRtVld[0]));
+  dff regBlk0RtVld (.q(blkRtVld[0]), .clk(clk), .rst_n(rst_n), .d(peRtVldSrc[0]));
   dff regBlk1RtVld (.q(blkRtVld[1]), .clk(clk), .rst_n(rst_n), .d(blkRtVld[0]));
   dff regBlk3RtVld (.q(blkRtVld[3]), .clk(clk), .rst_n(rst_n), .d(blkRtVld[1]));
 
@@ -458,7 +414,7 @@ module zvt (
   dff #(.WIDTH(`PC_WIDTH)) regMiscRtInfoPc (.q(miscRtInfoPcD1), .clk(clk), .rst_n(rst_n), .d(miscRtInfo.uop_pc));
 
   for(genvar i=0; i<`NUM_BLK; i++) begin
-      dff #(.WIDTH(`PC_WIDTH)) regBlk0Pc (.q(pcBlkD1[i]), .clk(clk), .rst_n(rst_n), .d(peRtInfo[i].uop_pc));
+      dff #(.WIDTH(`PC_WIDTH)) regBlk0Pc (.q(pcBlkD1[i]), .clk(clk), .rst_n(rst_n), .d(peRtInfoSrc[i].uop_pc));
   end
 
   // Block fp exception
@@ -468,11 +424,11 @@ module zvt (
       for(int i=0; i<`NUM_BLK; i++) begin
           statusBlk[i]    = '0;
           if(blkRtVld[i]) begin
-              statusBlk[i].OF = peRtInfo[i].status.OF;
-              statusBlk[i].NV = peRtInfo[i].status.NV;
+              statusBlk[i].OF = peRtInfoSrc[i].status.OF;
+              statusBlk[i].NV = peRtInfoSrc[i].status.NV;
           end else begin
-              statusBlk[i].OF = statusBlkD1[i].OF | peRtInfo[i].status.OF;
-              statusBlk[i].NV = statusBlkD1[i].NV | peRtInfo[i].status.NV;
+              statusBlk[i].OF = statusBlkD1[i].OF | peRtInfoSrc[i].status.OF;
+              statusBlk[i].NV = statusBlkD1[i].NV | peRtInfoSrc[i].status.NV;
           end
       end
   end
@@ -486,7 +442,7 @@ module zvt (
   logic [$clog2(`NUM_MT)-1:0] blk0RtMtIdx, blk1RtMtIdx, blk2RtMtIdx, blk3RtMtIdx;
 
   dff #(.WIDTH($clog2(`NUM_MT))) regMiscRtMtIdx (.q(miscRtMtIdxD1 ), .clk(clk), .rst_n(rst_n), .d(miscRtInfo.mtIdx));
-  dff #(.WIDTH($clog2(`NUM_MT))) regBlk0RtMtIdx (.q(blk0RtMtIdx   ), .clk(clk), .rst_n(rst_n), .d(peRtInfo[0].mtIdx));
+  dff #(.WIDTH($clog2(`NUM_MT))) regBlk0RtMtIdx (.q(blk0RtMtIdx   ), .clk(clk), .rst_n(rst_n), .d(peRtInfoSrc[0].mtIdx));
   dff #(.WIDTH($clog2(`NUM_MT))) regBlk1RtMtIdx (.q(blk1RtMtIdx   ), .clk(clk), .rst_n(rst_n), .d(blk0RtMtIdx));
   dff #(.WIDTH($clog2(`NUM_MT))) regBlk3RtMtIdx (.q(blk3RtMtIdx   ), .clk(clk), .rst_n(rst_n), .d(blk1RtMtIdx));
 
@@ -693,143 +649,62 @@ module zvt (
     .writeData      (writeData) 
 `endif
   );
-  
+
 `ifdef VME_FT_ON
-  // Compare-and-commit in front of the tile write ports (05 M2).
-  // pe_sel picks the delayed, checked write; misc writes pass straight
-  // through. The third source (rewrite, VME_FT_WCHK_ON) is added in stage 2.
-  logic                                                            ft_pe_sel;
-  logic                                                            ft_pass;
-  logic [`NUM_BLK-1:0]                                             peFtPass;
-  logic [`NUM_BLK-1:0][$clog2(`PROCESS_DELAY)-1:0]                 peFtGrp;
-  logic [`NUM_BLK-1:0][1:0]                                        peFtSlot;
-  RVFEXP_t [`NUM_BLK-1:0]                                          peFtFpexp;
-  logic [`NUM_BLK-1:0][$clog2(`PROCESS_DELAY+1)-1:0]               peFtExpGrp;
-  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE-1:0]        ft_cmt_wen;
-  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_MT)-1:0]      ft_cmt_mt;
-  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_SUBTILE)-1:0] ft_cmt_sub;
-  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE*8-1:0]      ft_cmt_data;
-  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE-1:0]        ft_mt_wen;
-  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_MT)-1:0]      ft_mt_mt;
-  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_SUBTILE)-1:0] ft_mt_sub;
-  logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE*8-1:0]      ft_mt_data;
-
-  // M4: rollback state machine signals
-  logic ft_mismatch, ft_trap;
-  logic ft_rollback;  // pulse to clear done mask and RS offset
-
+  // Compare-and-commit, in-order check, rollback and trap (04 §4.1 parts 2
+  // and 4). The array's raw writes never reach the tile; only zvt_ft's
+  // checked, delayed write does.
   zvt_ft u_zvt_ft (
-    .clk          (clk),
-    .rst_n        (rst_n),
-    .flush        (flush),
-    .pe_wen_i     (peWriteEn),
-    .pe_mt_i      (peWriteMtIdx),
-    .pe_sub_i     (peWriteSubIdx),
-    .pe_data_i    (peWriteData),
-    .pe_pass_i    (peFtPass),
-    .pe_grp_i     (peFtGrp),
-    .pe_slot_i    (peFtSlot),
-    .pe_fpexp_i   (peFtFpexp),
-    .pe_exp_grp_i (peFtExpGrp),
-    .ft_fpexp_vld_o(fpexpVld),
-    .ft_fpexp_o   (fpexp),
-    .ft_fpexp_rdy_i(fpexpRdy),
-    .ft_pass_o    (ft_pass),
-    .pe_sel_o     (ft_pe_sel),
-    .ft_wen_o     (ft_cmt_wen),
-    .ft_mt_o      (ft_cmt_mt),
-    .ft_sub_o     (ft_cmt_sub),
-    .ft_data_o    (ft_cmt_data),
-    .ft_mismatch_o(ft_mismatch),
-    .rollback_i   (ft_rollback),
-    .ft_trap_o    (ft_trap),
-    .ft_trap_tag_o(vmeFtTrapTag),
-    .rob_tag_i    (vmeRtCmd.rob_tag)
+    .clk            (clk),
+    .rst_n          (rst_n),
+    .flush          (flush),
+    .iss_g0_i       (peFtIssG0),
+    .iss_slot_i     (peFtIssSlot),
+    .iss_exp_i      (peFtIssExp),
+    .iss_tag_i      (peFtIssTag),
+    .iss_pc_i       (peFtIssPc),
+    .iss_tile_i     (peFtIssTile),
+    .arr_busy_i     (peFtArrBusy),
+    .pe_wen_i       (peWriteEn),
+    .pe_mt_i        (peWriteMtIdx),
+    .pe_sub_i       (peWriteSubIdx),
+    .pe_data_i      (peWriteData),
+    .pe_pass_i      (peFtPass),
+    .pe_grp_i       (peFtGrp),
+    .pe_slot_i      (peFtSlot),
+    .pe_mulst_i     (peFtMulSt),
+    .pe_addst_i     (peFtAddSt),
+    .pe_sel_o       (ft_pe_sel),
+    .ft_wen_o       (ft_cmt_wen),
+    .ft_mt_o        (ft_cmt_mt),
+    .ft_sub_o       (ft_cmt_sub),
+    .ft_data_o      (ft_cmt_data),
+    .ft_fpexp_vld_o (fpexpVld),
+    .ft_fpexp_o     (fpexp),
+    .ft_fpexp_rdy_i (fpexpRdy),
+    .ft_pass_o      (ft_pass),
+    .pass_tag_o     (ft_pass_tag),
+    .pass_pc_o      (ft_pass_pc),
+    .pass_tile_o    (ft_pass_tile),
+    .stop_o         (ft_stop),
+    .rollback_o     (ft_rollback),
+    .head_slot_o    (ft_head_slot),
+    .busy_o         (ft_unit_busy),
+    .ft_mismatch_o  (ft_mismatch),
+    .ft_trap_o      (vmeFtTrap),
+    .ft_trap_tag_o  (vmeFtTrapTag)
   );
 
-  assign ftRel = ft_pass && (pe_inflight_cnt > 0);
-  assign ftInFlight = pe_inflight_cnt > 0;
-  assign ftRollback = ft_rollback;  // from state machine to rvv_backend -> RS
-
-  // M4: Rollback state machine (04 §4.1 part 4)
-  // On mismatch: stop issue -> drain PE pipeline (~10 cycles) -> wait for pending
-  // retire -> rollback pulse -> retry. On trap: wait for flush.
-  typedef enum logic [1:0] {
-    FT_IDLE     = 2'b00,  // normal operation
-    FT_DRAIN    = 2'b01,  // draining PE pipeline after mismatch
-    FT_ROLLBACK = 2'b10,  // rollback pulse (1 cycle)
-    FT_TRAP     = 2'b11   // trap, wait for flush
-  } ft_state_t;
-
-  ft_state_t ft_state;
-  logic [3:0] drain_cnt;  // count drain cycles (max 15, need ~10)
-
-  assign vmeFtTrap = (ft_state == FT_TRAP);
-
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n || flush) begin
-      ft_state     <= FT_IDLE;
-      drain_cnt    <= '0;
-      ft_rollback  <= 1'b0;
-    end else begin
-      ft_rollback <= 1'b0;  // default: pulse only in ROLLBACK state
-      case (ft_state)
-        FT_IDLE: begin
-          if (ft_trap) begin
-            ft_state <= FT_TRAP;
-          end else if (ft_mismatch) begin
-            ft_state  <= FT_DRAIN;
-            drain_cnt <= '0;
-          end
-        end
-        FT_DRAIN: begin
-          drain_cnt <= drain_cnt + 1'b1;
-          // Wait for PE pipeline drain AND any pending retire to complete
-          if (drain_cnt >= 4'd10 && !pe_pending_retire) begin
-            ft_state <= FT_ROLLBACK;
-          end
-        end
-        FT_ROLLBACK: begin
-          ft_rollback <= 1'b1;  // pulse to zvt_ft and RS
-          ft_state    <= FT_IDLE;
-        end
-        FT_TRAP: begin
-          // wait for flush (handled by !rst_n || flush above)
-        end
-      endcase
-    end
-  end
-
-`ifndef SYNTHESIS
-  always_ff @(posedge clk) begin
-    if (rst_n && !flush) begin
-      if (ft_mismatch && ft_state == FT_IDLE)
-        $display("[VME_FT_ROLLBACK] %0t MISMATCH detected, entering DRAIN", $time);
-      if (ft_state == FT_ROLLBACK)
-        $display("[VME_FT_ROLLBACK] %0t ROLLBACK pulse, returning to IDLE", $time);
-      if (ft_trap && ft_state == FT_IDLE)
-        $display("[VME_FT_TRAP] %0t TRAP rob_tag=%0d", $time, vmeFtTrapTag);
-      // M4: Log mtInfo clear on rollback
-      if (mtInfo_clear && ft_rollback)
-        $display("[VME_FT_MTINFO_CLEAR] %0t Clearing mtInfo FIFOs on rollback (pe_pending_retire=%b)", $time, pe_pending_retire);
-
-      // Log pending retire waits in DRAIN
-      if (ft_state == FT_DRAIN && drain_cnt >= 4'd10 && pe_pending_retire)
-        $display("[VME_FT_DRAIN_WAIT] %0t Waiting for pending retire before rollback", $time);
-
-      // Assertion: mtInfo clear 时不应有 pending retire
-      if (mtInfo_clear && ft_rollback && pe_pending_retire)
-        $error("[VME_FT_ASSERT] %0t mtInfo clear with pending retire, may lose older records", $time);
-    end
-  end
+  assign ftRel      = ft_pass;
+  assign ftRollback = ft_rollback;
+`ifdef VME_FT_INJECT_ON
+  assign ftG0Strobe = peFtIssG0;
 `endif
 
-  // Write-port mux. The array's raw write is never committed as-is: it goes
-  // through zvt_ft and comes back one cycle later as the checked write
-  // (ft_pe_sel). While the array is driving a raw write, the tile ports are
-  // held quiet so the two copies do not land before they are compared. When
-  // the array is idle, misc writes (vtle, vtzero, vtmv.t.v, loads) pass
-  // straight through, which is what zvt_ctrl is driving on writeEn then.
+  // Write-port mux. A checked write wins; while the array drives a raw write
+  // the ports stay quiet (it is never committed as is). Misc writes (vtle,
+  // vtzero, vtmv.t.v) only happen when no PE work is left (ftBusy), so they
+  // pass straight through then.
   always_comb begin
     if (ft_pe_sel) begin
       ft_mt_wen  = ft_cmt_wen;
@@ -848,39 +723,109 @@ module zvt (
       ft_mt_data = writeData;
     end
   end
+
+  // Retire information for a checked PE instruction, in the shape the
+  // original chain expects from the array: block 0's at the pass, blocks 1/2
+  // one cycle later, block 3 two cycles later.
+  assign peRtVldSrc = {{(`NUM_BLK-1){1'b0}}, ft_pass};
+`ifdef RVVI_ON
+  PE_RTINFO_t ftRtInfo, ftRtInfoD1, ftRtInfoD2;
+  always_comb begin
+    ftRtInfo        = '0;
+    ftRtInfo.uop_pc = ft_pass_pc;
+    ftRtInfo.mtIdx  = ft_pass_tile;
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      ftRtInfoD1 <= '0;
+      ftRtInfoD2 <= '0;
+    end else begin
+      ftRtInfoD1 <= ftRtInfo;
+      ftRtInfoD2 <= ftRtInfoD1;
+    end
+  end
+  assign peRtInfoSrc[0] = ftRtInfo;
+  assign peRtInfoSrc[1] = ftRtInfoD1;
+  assign peRtInfoSrc[2] = ftRtInfoD1;
+  assign peRtInfoSrc[3] = ftRtInfoD2;
 `endif
 
+  // Issue bookkeeping (RS as ROB, 04 §4.1 part 3). ftInflight counts PE
+  // instructions issued in the current attempt and not yet checked: it is
+  // the issue view's offset / ZVT_LMUL. ftRtAhead counts PE instructions
+  // already in rtCmd and not yet checked. An issue whose position equals
+  // ftRtAhead is the first issue of its instruction and pushes rtCmd; a
+  // reissue after rollback sits below ftRtAhead and does not.
+  logic [2:0] ftInflight, ftRtAhead;
+  logic       ftIssDone;
+  assign ftIssDone  = &(peCmdVld & peCmdRdy);
+  assign ftRtPushEn = (ftInflight == ftRtAhead);
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      ftInflight <= '0;
+      ftRtAhead  <= '0;
+    end else if (flush) begin
+      ftInflight <= '0;
+      ftRtAhead  <= '0;
+    end else begin
+      ftInflight <= ft_rollback ? '0 : ftInflight + 3'(ftIssDone) - 3'(ft_pass);
+      ftRtAhead  <= ftRtAhead + 3'(ftIssDone && ftRtPushEn) - 3'(ft_pass);
+    end
+  end
+  assign ftBusy = ft_unit_busy || (ftInflight != '0) || (ftRtAhead != '0);
+
+`ifndef SYNTHESIS
+  int     rt_fd;
+  longint rt_cyc;
+  initial begin
+    string path;
+    rt_fd = 0;
+    if ($value$plusargs("VME_FT_TRACE=%s", path)) rt_fd = $fopen(path, "a");
+  end
+  function automatic void rt_tr(string line);
+    $display("%s", line);
+    if (rt_fd != 0) begin
+      $fdisplay(rt_fd, "%s", line);
+      $fflush(rt_fd);
+    end
+  endfunction
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) rt_cyc <= 0; else rt_cyc <= rt_cyc + 1;
+  always_ff @(posedge clk) begin
+    if (rst_n && !flush) begin
+      if (rtCmdVld && rtCmdRdy)
+        rt_tr($sformatf("[VME_RT_PUSH] %0t cyc=%0d PC=0x%0h isPe=%0d rob_tag=%0d",
+                        $time, rt_cyc,
+                      `ifdef TB_SUPPORT
+                        rtCmd.inst_pc,
+                      `else
+                        0,
+                      `endif
+                        rtCmd.isPe, rtCmd.rob_tag));
+      if (vmeRtVld && vmeRtRdy)
+        rt_tr($sformatf("[VME_RT_HANDSHAKE] %0t cyc=%0d PC=0x%0h rob_tag=%0d isPe=%0d isStore=%0d RETIRED",
+                        $time, rt_cyc,
+                      `ifdef TB_SUPPORT
+                        vmeRtCmd.inst_pc,
+                      `else
+                        0,
+                      `endif
+                        vmeRtCmd.rob_tag, vmeRtCmd.isPe, vmeRtCmd.isStore));
+      if (ftIssDone && ft_stop)
+        $error("zvt: PE issue while zvt_ft has stopped issue");
+      if (ftInflight > 3'd4)
+        $error("zvt: more than 4 PE instructions in flight");
+    end
+  end
+`endif
+`endif
+  
   // res info queue of each block
   MT_INFO_t [`NUM_BLK-1:0] mtInfo;
   logic     [`NUM_BLK-1:0] mtInfoRdy;
-  logic     [`NUM_BLK-1:0] mtRtInfoVld;
+  logic     [`NUM_BLK-1:0] mtRtInfoVld;  
   MT_INFO_t [`NUM_BLK-1:0] mtRtInfo;
   logic     [`NUM_BLK-1:0] mtInfoAempty;
-
-`ifdef VME_FT_ON
-  // M4: Clear mtInfo FIFOs on rollback to discard failed attempt's records
-  // Track pending retires: ft_pass but not yet retired
-  logic mtInfo_clear;
-  logic pe_pending_retire;  // PE instruction passed but awaiting retire handshake
-
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n || flush)
-      pe_pending_retire <= 1'b0;
-    else begin
-      // Set on ft_pass, clear on actual retire handshake (uses vmeRtCmdD1, not queue head)
-      // Handle same-cycle: old retire + new ft_pass
-      case ({ft_pass, vmeRtVld && vmeRtRdy && vmeRtCmdD1.isPe})
-        2'b00: pe_pending_retire <= pe_pending_retire;  // no change
-        2'b01: pe_pending_retire <= 1'b0;                // retire only
-        2'b10: pe_pending_retire <= 1'b1;                // ft_pass only
-        2'b11: pe_pending_retire <= 1'b1;                // both: new pending
-      endcase
-    end
-  end
-
-  // Only clear mtInfo after pending retire completes (safe with backpressure)
-  assign mtInfo_clear = flush || (ft_rollback && !pe_pending_retire);
-`endif
 
   for (genvar i=0; i<`NUM_BLK; i++) begin
     assign mtInfo[i].Vld        = blkRtVld[i] || miscRtVldD1;
@@ -907,8 +852,8 @@ module zvt (
       .rst_n        (rst_n),
       .push         (mtInfo[i].Vld),
       .datain       (mtInfo[i]),
-      .pushRdy      (mtInfoRdy[i]),
-      .pop          (vmeRtVld&vmeRtRdy),
+      .pushRdy      (mtInfoRdy[i]),      
+      .pop          (vmeRtVld&vmeRtRdy),  
       .dataout      (mtRtInfo[i]),
       .full         (),
       .almost_full  (),
@@ -918,12 +863,7 @@ module zvt (
       .wptr         (),
       .rptr         (),
       .entry_count  (),
-    `ifdef VME_FT_ON
-      // M4: Clear on rollback to discard failed attempt's mtInfo (04 §4.1 ③)
-      .clear        (mtInfo_clear)
-    `else
       .clear        (flush)
-    `endif
     );
 
     assign mtRtInfoVld[i] = ~mtInfoAempty[i];
@@ -1004,32 +944,9 @@ module zvt (
   `endif
 `endif // RVVI_ON
 
-`ifdef VME_FT_ON
-  // M3: track in-flight PE instructions (issued but not yet released from RS)
-  logic pe_iss;
-  assign pe_iss = (&uopRdy) && !ftInFlight;  // actual issue, not just ready
-
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n || flush) begin
-      pe_inflight_cnt <= 0;
-    end else if (ft_rollback) begin
-      // M4: on rollback, clear count so instruction can re-issue
-      pe_inflight_cnt <= 0;
-    end else begin
-      // Increment on issue, decrement on release (ft_pass)
-      // Guard ft_pass with pe_inflight_cnt check to prevent spurious decrements
-      pe_inflight_cnt <= pe_inflight_cnt + (pe_iss ? `ZVT_LMUL : 0)
-                                          - ((ft_pass && (pe_inflight_cnt > 0)) ? `ZVT_LMUL : 0);
-    end
-  end
-`endif
-
   // busy
 `ifdef VME_FT_ON
-  // ftRel already assigned at line 619: ft_pass && (pe_inflight_cnt > 0)
-  // DO NOT reassign here - processing_pe is a single flag and breaks when multiple
-  // PE instructions are in flight. See 05-vme-implementation.md M3 debug notes.
-  assign zvtBusy = peBusy || (pe_inflight_cnt > 0) || !vmelsuAempty || !vmelsuresAempty || !rtCmdAempty;
+  assign zvtBusy = peBusy || ftBusy || !vmelsuAempty || !vmelsuresAempty || !rtCmdAempty;
 `else
   assign zvtBusy = peBusy || !vmelsuAempty || !vmelsuresAempty || !rtCmdAempty;
 `endif

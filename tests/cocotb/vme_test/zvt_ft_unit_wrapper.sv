@@ -1,0 +1,217 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// VME FT module-level fixture: the dedicated RS (zvt_ft_rs) feeding zvt,
+// wired as in rvv_backend, so issue, release, rollback and replay run on
+// the real RS. The testbench controls what full-core programs cannot:
+// when trap_flush arrives (flush) and the retire handshake (vmeRtRdy).
+//
+// cmd_go (one cycle, while cmd_rdy) pushes one int8 vtmmu into the RS: 4
+// uops, 3 in the first cycle and 1 in the second, like dispatch. uop k
+// carries A row k = cmd_a + k (bytewise) in vs2 and B row k = cmd_b + k in
+// vs1, tm = cmd_tm, tn = cmd_tn, tk = 4, tile = cmd_tile, rob_tag = cmd_tag.
+
+`ifndef HDL_VERILOG_RVV_DESIGN_RVV_SVH
+`include "rvv_backend.svh"
+`endif
+
+module zvt_ft_unit_wrapper (
+  input  logic                      clk,
+  input  logic                      rst_n,
+  input  logic                      flush,
+  input  logic                      vmeRtRdy_i,
+  input  logic                      hold_i,        // keep the RS view empty
+
+  input  logic                      cmd_go,
+  output logic                      cmd_rdy,
+  input  logic [`ROB_TAG_WIDTH-1:0] cmd_tag,
+  input  logic [3:0]                cmd_tile,
+  input  logic [4:0]                cmd_tm,
+  input  logic [4:0]                cmd_tn,
+  input  logic [7:0]                cmd_a,
+  input  logic [7:0]                cmd_b,
+
+  // observation (sampled on the rising edge)
+  output logic                      rt_vld_o,      // retire handshake this cycle
+  output logic [`ROB_TAG_WIDTH-1:0] rt_tag_o,
+  output logic                      rt_is_pe_o,
+  output logic [1:0]                ft_state_o,
+  output logic                      ft_pass_o,
+  output logic                      ft_rollback_o,
+  output logic                      ft_trap_o,
+  output logic [`ROB_TAG_WIDTH-1:0] ft_trap_tag_o,
+  output logic [4:0]                rs_count_o,
+  output logic [4:0]                rs_off_o,
+  output logic [3:0]                rtq_count_o,
+  output logic [3:0]                mtinfo_count_o,
+  output logic                      mt_wr_o,       // any write into zvt_mt
+  output logic                      zvt_busy_o
+);
+
+  localparam int M = `NUM_DP_UOP;
+  localparam int N = `ZVT_LMUL;
+
+  // --- uop generator -------------------------------------------------
+  logic [1:0]                phase;   // 0 idle, 1 first push, 2 second push
+  logic [`ROB_TAG_WIDTH-1:0] g_tag;
+  logic [3:0]                g_tile;
+  logic [4:0]                g_tm, g_tn;
+  logic [7:0]                g_a, g_b;
+  logic [M-1:0]              push;
+  ZVT_RS_t [M-1:0]           pdata;
+  logic [M-1:0]              rs_afull;
+
+  function automatic ZVT_RS_t mk_uop(int k);
+    ZVT_RS_t u;
+    u = '0;
+`ifdef TB_SUPPORT
+    u.uop_pc = 32'h1000 + 32'(g_tag) * 4;
+`endif
+    u.rob_tag         = g_tag;
+    u.rob_entry       = '0;
+    u.uop_funct6      = 6'h3C;
+    u.uop_funct3      = OPIVV;
+    u.is_lsu          = 1'b0;
+    u.mtwiden         = 2'd3;
+    u.tm              = g_tm;
+    u.vl              = g_tn;
+    u.tk              = 3'd4;
+    u.sew             = SEW8;
+    u.eew_mt          = EEW8;
+    u.rndMode         = fpnew_pkg::RNE;
+    u.dst_index       = {g_tile, 1'b0};
+    u.first_uop_valid = (k == 0);
+    u.last_uop_valid  = (k == N-1);
+    u.uop_index       = k[$clog2(`EMUL_MAX)-1:0];
+    for (int i = 0; i < `VLENB; i++) begin
+      u.vs2_data[i*8 +: 8] = g_a + 8'(k) + 8'(i);
+      u.vs1_data[i*8 +: 8] = g_b + 8'(k) + 8'(2*i);
+    end
+    return u;
+  endfunction
+
+  assign cmd_rdy = (phase == 2'd0) && !rs_afull[M-1];
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      phase <= 2'd0;
+    end else if (flush) begin
+      phase <= 2'd0;
+    end else begin
+      case (phase)
+        2'd0: if (cmd_go && cmd_rdy) begin
+          phase <= 2'd1;
+          g_tag <= cmd_tag; g_tile <= cmd_tile; g_tm <= cmd_tm; g_tn <= cmd_tn;
+          g_a <= cmd_a; g_b <= cmd_b;
+        end
+        2'd1: if (!rs_afull[M-1]) phase <= 2'd2;
+        2'd2: if (!rs_afull[0])   phase <= 2'd0;
+        default: phase <= 2'd0;
+      endcase
+    end
+  end
+  always_comb begin
+    push  = '0;
+    pdata = '0;
+    if (phase == 2'd1 && !rs_afull[M-1]) begin
+      for (int k = 0; k < M; k++) begin
+        push[k]  = 1'b1;
+        pdata[k] = mk_uop(k);
+      end
+    end else if (phase == 2'd2 && !rs_afull[0]) begin
+      push[0]  = 1'b1;
+      pdata[0] = mk_uop(N-1);
+    end
+  end
+
+  // --- RS and zvt, wired like rvv_backend -------------------------------
+  logic    [N-1:0] uop_vld, uop_rdy, rs_vld;
+  ZVT_RS_t [N-1:0] uop;
+  assign uop_vld = hold_i ? '0 : rs_vld;
+  logic            rel, rollback, pe_pop;
+  assign pe_pop = &uop_rdy;
+
+  zvt_ft_rs #(.T(ZVT_RS_t), .M(M), .N(N), .DEPTH(`VME_FT_RS_DEPTH)) u_rs (
+    .clk(clk), .rst_n(rst_n),
+    .push(push), .pushRdy(), .datain(pdata), .almost_full(rs_afull),
+    .issue_vld(rs_vld), .issue_data(uop),
+    .iss(pe_pop), .rel(rel), .misc_pop(uop_rdy[0] & !pe_pop),
+    .rollback(rollback), .clear(flush)
+`ifdef VME_FT_INJECT_ON
+    , .inj_flip(1'b0), .inj_mask('0)
+`endif
+  );
+
+  logic         res_vld;
+  PU2ROB_t      res;
+  logic         l2v_vld;
+  UOP_VME2LSU_t v2l;
+  logic         v2l_vld;
+  logic         fpexp_vld;
+  RVFEXP_t      fpexp;
+  logic         rt_vld;
+  VMERT_t       rt;
+  logic         trap;
+  logic [`ROB_TAG_WIDTH-1:0] trap_tag;
+  logic         busy;
+
+  zvt zvt_inst (
+    .clk(clk), .rst_n(rst_n),
+    .uopVld(uop_vld), .uop(uop), .uopRdy(uop_rdy),
+    .res_vme2rvv_vld(res_vld), .res_vme2rvv(res), .res_vme2rvv_rdy(1'b1),
+    .uop_vme2lsu_vld(v2l_vld), .uop_vme2lsu(v2l), .uop_vme2lsu_rdy(1'b1),
+    .uop_lsu2vme_vld(1'b0), .uop_lsu2vme('0), .uop_lsu2vme_rdy(l2v_vld),
+    .fpexpVld(fpexp_vld), .fpexp(fpexp), .fpexpRdy(1'b1),
+    .vmeRtVld(rt_vld), .vmeRt(rt), .vmeRtRdy(vmeRtRdy_i),
+    .ftRel(rel), .ftRollback(rollback),
+    .vmeFtTrap(trap), .vmeFtTrapTag(trap_tag),
+`ifdef VME_FT_INJECT_ON
+    .ftG0Strobe(),
+`endif
+    .flush(flush), .zvtBusy(busy)
+  );
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      rt_vld_o <= 1'b0; ft_pass_o <= 1'b0; ft_rollback_o <= 1'b0; ft_trap_o <= 1'b0;
+      mt_wr_o <= 1'b0;
+    end else begin
+      rt_vld_o       <= rt_vld && vmeRtRdy_i;
+      rt_tag_o       <= rt.rob_tag;
+      rt_is_pe_o     <= zvt_inst.vmeRtCmd.isPe;
+      ft_state_o     <= zvt_inst.u_zvt_ft.state;
+      ft_pass_o      <= zvt_inst.u_zvt_ft.ft_pass_o;
+      ft_rollback_o  <= rollback;
+      ft_trap_o      <= trap;
+      ft_trap_tag_o  <= trap_tag;
+      rs_count_o     <= 5'(u_rs.entry_count);
+      rs_off_o       <= 5'(u_rs.off);
+      mt_wr_o        <= |zvt_inst.ft_mt_wen;
+      zvt_busy_o     <= busy;
+    end
+  end
+  // queue occupancy: rtCmd entries and block-0 mtInfo entries
+  logic [3:0] rtq_cnt, mti_cnt;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n || flush) begin
+      rtq_cnt <= '0;
+      mti_cnt <= '0;
+    end else begin
+      rtq_cnt <= rtq_cnt + 4'(zvt_inst.rtCmdVld && zvt_inst.rtCmdRdy) - 4'(rt_vld && vmeRtRdy_i);
+      mti_cnt <= mti_cnt + 4'(zvt_inst.mtInfo[0].Vld) - 4'(rt_vld && vmeRtRdy_i);
+    end
+  end
+  assign rtq_count_o    = rtq_cnt;
+  assign mtinfo_count_o = mti_cnt;
+
+endmodule

@@ -845,19 +845,92 @@ module rvv_backend
 
   `ifdef ZVT_ON
   `ifdef VME_FT_ON
-    // VME FT: dedicated RS (05 M1, pass-through → M3 decoupled → M4 rollback).
-    // iss: PE instruction ready AND no in-flight PE -> issue N entries
-    // rel: oldest instruction passed check -> release N entries (zvt_ft_rel)
-    // misc_pop: misc instruction (pop [0] only, not a full PE instruction)
-    // rollback: mismatch detected, clear RS offset to retry (M4)
+    // VME FT: dedicated RS acting as ROB and replay source (04 §4.1 part 3).
+    // iss: a PE instruction finished issuing (all N uops taken): advance the
+    //      issue view, keep the entries
+    // rel: the oldest PE instruction passed its check: free its N entries
+    // misc_pop: misc instruction, pops on issue as before (only with no PE
+    //      instruction unchecked, which zvt guarantees)
+    // rollback: rewind the issue view to the oldest unchecked instruction
     logic                   zvt_rs_pe_pop;
     logic                   zvt_ft_rel;
-    logic                   zvt_ft_inflight;
     logic                   zvt_ft_rollback;
     logic                   vme_ft_trap;
     logic [`ROB_TAG_WIDTH-1:0] vme_ft_trap_tag;
 
     assign zvt_rs_pe_pop = &pop_zvt2rs;
+
+  `ifdef VME_FT_INJECT_ON
+    // Fault injection into the RS payload (04 §4.3 site rs, a contrast case):
+    //   +VME_FT_INJ_SITE=rs      flip vs2_data bit INJ_BIT of the n-th PE
+    //                            uop pushed with first_uop_valid (before issue:
+    //                            both copies agree on the bad operand)
+    //   +VME_FT_INJ_SITE=rs_mid  flip the same bit in the stored entry right
+    //                            after the n-th g0p0: g0p1 differs, the replay
+    //                            reads the bad entry for both copies
+    //   +VME_FT_INJ_N=<n> +VME_FT_INJ_BIT=<i>
+    logic                      zvt_ft_g0;
+    ZVT_RS_t [`NUM_DP_UOP-1:0] rs_dp2zvt_inj;
+    logic                      rs_inj_on, rs_mid_on, rs_mid_fire;
+    int unsigned               rs_inj_n, rs_inj_bit, rs_push_cnt, rs_g0_cnt;
+    ZVT_RS_t                   rs_inj_mask;
+    initial begin
+      string site;
+      if (!$value$plusargs("VME_FT_INJ_SITE=%s", site)) site = "";
+      rs_inj_on = (site == "rs");
+      rs_mid_on = (site == "rs_mid");
+      if (!$value$plusargs("VME_FT_INJ_N=%d", rs_inj_n))     rs_inj_n   = 0;
+      if (!$value$plusargs("VME_FT_INJ_BIT=%d", rs_inj_bit)) rs_inj_bit = 0;
+    end
+    always_comb begin
+      int unsigned c;
+      rs_inj_mask = '0;
+      rs_inj_mask.vs2_data[rs_inj_bit % `VLEN] = 1'b1;
+      rs_dp2zvt_inj = rs_dp2zvt;
+      c = rs_push_cnt;
+      for (int k = 0; k < `NUM_DP_UOP; k++) begin
+        if (rs_valid_dp2zvt[k] && rs_dp2zvt[k].first_uop_valid && !rs_dp2zvt[k].is_lsu &&
+            (rs_dp2zvt[k].uop_funct3 == OPIVV || rs_dp2zvt[k].uop_funct3 == OPFVV)) begin
+          c++;
+          if (rs_inj_on && (rs_inj_n != 0) && (c == rs_inj_n))
+            rs_dp2zvt_inj[k] = rs_dp2zvt[k] ^ rs_inj_mask;
+        end
+      end
+      rs_mid_fire = rs_mid_on && (rs_inj_n != 0) && zvt_ft_g0 && (rs_g0_cnt + 1 == rs_inj_n);
+    end
+    int rs_inj_fd;
+    initial begin
+      string path;
+      rs_inj_fd = 0;
+      if ($value$plusargs("VME_FT_TRACE=%s", path)) rs_inj_fd = $fopen(path, "a");
+    end
+    function automatic void rs_inj_log(string line);
+      $display("%s", line);
+      if (rs_inj_fd != 0) begin
+        $fdisplay(rs_inj_fd, "%s", line);
+        $fflush(rs_inj_fd);
+      end
+    endfunction
+    always_ff @(posedge clk or negedge rst_n) begin
+      if (!rst_n) begin
+        rs_push_cnt <= 0;
+        rs_g0_cnt   <= 0;
+      end else begin
+        for (int k = 0; k < `NUM_DP_UOP; k++)
+          if (rs_valid_dp2zvt[k] && rs_dp2zvt[k].first_uop_valid && !rs_dp2zvt[k].is_lsu &&
+              (rs_dp2zvt[k].uop_funct3 == OPIVV || rs_dp2zvt[k].uop_funct3 == OPFVV)) begin
+            rs_push_cnt <= rs_push_cnt + 1;
+            if (rs_inj_on && (rs_inj_n != 0) && (rs_push_cnt + 1 == rs_inj_n))
+              rs_inj_log($sformatf("[VME_FT] %0t inject site=rs bit=%0d tag=%0d (RS payload, before issue)",
+                                   $time, rs_inj_bit, rs_dp2zvt[k].rob_tag));
+          end
+        if (zvt_ft_g0) rs_g0_cnt <= rs_g0_cnt + 1;
+        if (rs_mid_fire)
+          rs_inj_log($sformatf("[VME_FT] %0t inject site=rs_mid bit=%0d (stored RS entry after g0p0)",
+                               $time, rs_inj_bit));
+      end
+    end
+  `endif
 
     zvt_ft_rs #(
         .T              (ZVT_RS_t),
@@ -869,15 +942,24 @@ module rvv_backend
         .rst_n          (rst_n),
         .push           (rs_valid_dp2zvt),
         .pushRdy        (),
+      `ifdef VME_FT_INJECT_ON
+        .datain         (rs_dp2zvt_inj),
+      `else
         .datain         (rs_dp2zvt),
+      `endif
         .almost_full    (zvt_rs_almost_full),
         .issue_vld      (uop_valid_rs2zvt),
         .issue_data     (uop_rs2zvt),
-        .iss            (zvt_rs_pe_pop & !zvt_ft_inflight),
+        .iss            (zvt_rs_pe_pop),
         .rel            (zvt_ft_rel),
         .misc_pop       (pop_zvt2rs[0] & !zvt_rs_pe_pop),
         .rollback       (zvt_ft_rollback),
         .clear          (trap_flush_rvv)
+      `ifdef VME_FT_INJECT_ON
+        ,
+        .inj_flip       (rs_mid_fire),
+        .inj_mask       (rs_inj_mask)
+      `endif
     );
 
     assign fifo_almost_empty_rs2zvt = ~uop_valid_rs2zvt;
@@ -1191,25 +1273,22 @@ module rvv_backend
       .fpexpRdy                     (zvtFpexpRdy),
     `ifdef VME_FT_ON
       .ftRel                        (zvt_ft_rel),
-      .ftInFlight                   (zvt_ft_inflight),
       .ftRollback                   (zvt_ft_rollback),
       .vmeFtTrap                    (vme_ft_trap),
       .vmeFtTrapTag                 (vme_ft_trap_tag),
+    `ifdef VME_FT_INJECT_ON
+      .ftG0Strobe                   (zvt_ft_g0),
+    `endif
     `endif
       .flush                        (trap_flush_rvv),
       .zvtBusy                      (zvtBusy)
     );
 
-    // M4: VME FT trap outputs
-    assign vme_ft_trap_valid_o = vme_ft_trap;
+  `ifdef VME_FT_ON
+    // VME FT trap (retries exhausted), merged into trap_valid_o in RvvCore
+    assign vme_ft_trap_valid_o   = vme_ft_trap;
     assign vme_ft_trap_rob_tag_o = vme_ft_trap_tag;
-
-`ifndef SYNTHESIS
-    always_ff @(posedge clk) begin
-      if (rst_n && vme_ft_trap)
-        $display("[VME_FT_TRAP_BACKEND] %0t trap rob_tag=%0d", $time, vme_ft_trap_tag);
-    end
-`endif
+  `endif
    `endif
 
     // LSU remap

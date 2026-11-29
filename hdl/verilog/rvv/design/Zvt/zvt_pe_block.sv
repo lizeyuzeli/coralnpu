@@ -27,6 +27,8 @@ module zvt_pe_block (
   ftPass,
   ftGrp,
   ftSlot,
+  ftMulSt,
+  ftAddSt,
 `endif
   fpexpRdy,
   blkRtVld,
@@ -70,6 +72,11 @@ module zvt_pe_block (
   output logic                                              ftPass;
   output logic [$clog2(`PROCESS_DELAY)-1:0]                 ftGrp;
   output logic [1:0]                                        ftSlot;
+  // OF/NV of this write, {of, nv}: the group's mul stage (depends only on
+  // A and B) and each element's adder, laid out like the write ports, so
+  // zvt_ft can compare them and report only what it commits.
+  output logic [1:0]                                        ftMulSt;
+  output logic [`NUM_BLKPORT-1:0][3:0][1:0]                 ftAddSt;
 `endif
   input  logic                                              fpexpRdy;
   // retiring informaiton
@@ -434,9 +441,17 @@ module zvt_pe_block (
 `ifdef VME_FT_ON
   // Carried from the issue through the mul and adder pipelines, so they
   // describe exactly the group whose write is on the ports this cycle.
-  assign ftPass = adderResTag.ftPass;
-  assign ftGrp  = adderResTag.writeMtId;
-  assign ftSlot = adderResTag.ftSlot;
+  assign ftPass  = adderResTag.ftPass;
+  assign ftGrp   = adderResTag.writeMtId;
+  assign ftSlot  = adderResTag.ftSlot;
+  assign ftMulSt = {adderResTag.status.OF, adderResTag.status.NV};
+  always_comb begin
+    ftAddSt = '0;
+    for(int i=0; i<`TE/2*`COMPRATIO; i++)
+      for(int j=0; j<`TE/2; j++)
+        ftAddSt[(`TE/4)*(i/2)+(j/2)][{i[0],j[0]}] = {adderResVld[i][j] & adderStatus[i][j].OF,
+                                                       adderResVld[i][j] & adderStatus[i][j].NV};
+  end
 `endif
 `ifdef RVVI_ON
   assign blkRtInfo.uop_pc = adderResVld[0][0] ? adderResTag.uop_pc : 'b0;

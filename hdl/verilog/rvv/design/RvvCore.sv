@@ -133,14 +133,75 @@ module RvvCore #(parameter N = 4,
 `endif
 );
 `ifdef RVV_FT_ON
-  // Frontend traps and backend FT traps share the trap output. The backend
-  // entry is older than anything still in the frontend, so it wins.
+  `define RVVCORE_FT_TRAP_MERGE
+`elsif VME_FT_ON
+  `define RVVCORE_FT_TRAP_MERGE
+`endif
+`ifdef RVVCORE_FT_TRAP_MERGE
+  // Frontend traps and backend FT traps (RVV FT, VME FT) share the trap
+  // output. Backend entries are older than anything still in the frontend,
+  // so they win; on the same cycle RVV FT wins over VME FT (04 §5.4). A VME
+  // trap is a one-cycle event and is sent at most once per flush.
   logic          fe_trap_valid;
   RVVInstruction fe_trap_data;
   logic          ft_trap_valid;
   RVVInstruction ft_trap_data;
-  assign trap_valid_o = ft_trap_valid | fe_trap_valid;
-  assign trap_data_o  = ft_trap_valid ? ft_trap_data : fe_trap_data;
+  logic                      vme_trap_valid;
+  logic [`ROB_TAG_WIDTH-1:0] vme_trap_tag;
+  logic                      vme_trap_go;
+  logic                      ft_trap_sent;
+  RVVInstruction             vme_trap_data;
+`ifndef RVV_FT_ON
+  assign ft_trap_valid = 1'b0;
+  assign ft_trap_data  = '0;
+`endif
+`ifndef VME_FT_ON
+  assign vme_trap_valid = 1'b0;
+  assign vme_trap_tag   = '0;
+`endif
+  always_ff @(posedge clk or negedge rstn) begin
+    if (!rstn)             ft_trap_sent <= 1'b0;
+    else if (flush)        ft_trap_sent <= 1'b0;
+    else if (trap_valid_o) ft_trap_sent <= 1'b1;
+  end
+  // VME sentinel: opcode STORE with all bits set, mtval = 0xFFFF_FFA7
+  // (RVV FT uses LOAD, 0xFFFF_FF87), so the host can tell the source.
+  always_comb begin
+    vme_trap_data         = '0;
+    vme_trap_data.rob_tag = vme_trap_tag;
+    vme_trap_data.pc      = '0;
+    vme_trap_data.opcode  = STORE;
+    vme_trap_data.bits    = '1;
+  end
+  assign vme_trap_go  = vme_trap_valid && !ft_trap_valid && !ft_trap_sent && !flush;
+  assign trap_valid_o = ft_trap_valid | vme_trap_go | fe_trap_valid;
+  assign trap_data_o  = ft_trap_valid ? ft_trap_data :
+                        vme_trap_go   ? vme_trap_data : fe_trap_data;
+`ifndef SYNTHESIS
+`ifdef VME_FT_ON
+  int vme_l1_fd;
+  initial begin
+    string path;
+    vme_l1_fd = 0;
+    if ($value$plusargs("VME_FT_TRACE=%s", path)) vme_l1_fd = $fopen(path, "a");
+  end
+  always_ff @(posedge clk) begin
+    if (rstn && trap_valid_o) begin
+      string src, line;
+      if (ft_trap_valid)    src = "rvv_ft";
+      else if (vme_trap_go) src = "vme_ft";
+      else                  src = "frontend";
+      line = $sformatf("[VME_FT_L1_TRAP] %0t trap_valid_o=1 rob_tag=%0d opcode=%0d bits=0x%07h source=%s",
+                       $time, trap_data_o.rob_tag, trap_data_o.opcode, trap_data_o.bits, src);
+      $display("%s", line);
+      if (vme_l1_fd != 0) begin
+        $fdisplay(vme_l1_fd, "%s", line);
+        $fflush(vme_l1_fd);
+      end
+    end
+  end
+`endif
+`endif
 `endif
   logic [N-1:0] frontend_cmd_valid;
   RVVCmd [N-1:0] frontend_cmd_data;
@@ -169,7 +230,7 @@ module RvvCore #(parameter N = 4,
       .cmd_data_o(frontend_cmd_data),
       .queue_capacity_i(queue_capacity_internal),
       .queue_capacity_o(queue_capacity),
-`ifdef RVV_FT_ON
+`ifdef RVVCORE_FT_TRAP_MERGE
       .trap_valid_o(fe_trap_valid),
       .trap_data_o(fe_trap_data),
 `else
@@ -368,6 +429,10 @@ module RvvCore #(parameter N = 4,
       .ft_trap_valid_o(ft_trap_valid),
       .ft_trap_data_o(ft_trap_data),
 `endif
+`ifdef VME_FT_ON
+      .vme_ft_trap_valid_o(vme_trap_valid),
+      .vme_ft_trap_rob_tag_o(vme_trap_tag),
+`endif
       .rvv_idle(rvv_backend_idle),
       .rd_rob2rt_o(rd_rob2rt_o)
 `ifdef ZVT_ON
@@ -399,3 +464,7 @@ module RvvCore #(parameter N = 4,
 `endif
 
 endmodule
+
+`ifdef RVVCORE_FT_TRAP_MERGE
+`undef RVVCORE_FT_TRAP_MERGE
+`endif

@@ -237,10 +237,51 @@ module zvt_ft_precise_completion_wrapper (
 `endif
 
 `ifdef VME_FT_ON
+  // The current zvt_ft learns an instruction's expected groups from the
+  // array's g0p0 issue strobe. This fixture has no array: it issues slot 0
+  // with tb_all_exp_grp_i on the first write after reset, and again after a
+  // pass, so each run of writes is one instruction. Flags: tb_fpexp_i's
+  // OF/NV as the group's mul-stage flags; no per-element adder flags.
+  // rollback_i and rob_tag_i: rollback is internal now; the tag is the
+  // issued instruction's.
+  logic       iss_pending;
+  logic [1:0] iss_slot;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      iss_pending <= 1'b1;
+      iss_slot    <= '0;
+    end else if (flush) begin
+      iss_pending <= 1'b1;
+      iss_slot    <= '0;
+    end else begin
+      if (tb_valid_i && iss_pending) iss_pending <= 1'b0;
+      if (ft_pass_o) begin
+        iss_pending <= 1'b1;
+        iss_slot    <= iss_slot + 2'd1;
+      end
+    end
+  end
+  logic [`NUM_BLK-1:0][1:0] dut_pe_mulst;
+  always_comb
+    for (int b = 0; b < `NUM_BLK; b++)
+      dut_pe_mulst[b] = {dut_pe_fpexp[b].of, dut_pe_fpexp[b].nv};
+  logic [`NUM_BLK-1:0][1:0] dut_pe_slot_iss;
+  always_comb
+    for (int b = 0; b < `NUM_BLK; b++)
+      dut_pe_slot_iss[b] = iss_slot;
+
   zvt_ft zvt_ft_inst (
     .clk(clk),
     .rst_n(rst_n),
     .flush(flush),
+
+    .iss_g0_i(tb_valid_i && iss_pending),
+    .iss_slot_i(iss_slot),
+    .iss_exp_i(dut_pe_exp_grp),
+    .iss_tag_i(rob_tag_i),
+    .iss_pc_i('0),
+    .iss_tile_i('0),
+    .arr_busy_i(1'b0),
 
     .pe_wen_i(dut_pe_wen),
     .pe_mt_i(dut_pe_mt),
@@ -248,9 +289,9 @@ module zvt_ft_precise_completion_wrapper (
     .pe_data_i(dut_pe_data),
     .pe_pass_i(dut_pe_pass),
     .pe_grp_i(dut_pe_grp),
-    .pe_slot_i(dut_pe_slot),
-    .pe_fpexp_i(dut_pe_fpexp),
-    .pe_exp_grp_i(dut_pe_exp_grp),
+    .pe_slot_i(dut_pe_slot_iss),
+    .pe_mulst_i(dut_pe_mulst),
+    .pe_addst_i('0),
 
     .pe_sel_o(ft_pe_sel_o),
     .ft_wen_o(ft_wen_o),
@@ -263,13 +304,16 @@ module zvt_ft_precise_completion_wrapper (
     .ft_fpexp_rdy_i(ft_fpexp_rdy_i),
 
     .ft_pass_o(ft_pass_o),
+    .pass_tag_o(),
+    .pass_pc_o(),
+    .pass_tile_o(),
+    .stop_o(),
+    .rollback_o(),
+    .head_slot_o(),
+    .busy_o(),
     .ft_mismatch_o(ft_mismatch_o),
-
-    .rollback_i(rollback_i),
-
     .ft_trap_o(ft_trap_o),
-    .ft_trap_tag_o(ft_trap_tag_o),
-    .rob_tag_i(rob_tag_i)
+    .ft_trap_tag_o(ft_trap_tag_o)
   );
 `else
   // If FT is not enabled, tie off outputs

@@ -42,10 +42,18 @@ module zvt_ft_rs #(
   input  logic          misc_pop,
   input  logic          rollback,
   input  logic          clear
+`ifdef VME_FT_INJECT_ON
+  ,
+  // Simulation fault injection (04 §4.3 site rs_mid): XOR inj_mask into the
+  // stored entry at view index 0. The entry stays corrupted, so the replay
+  // reads the same bad payload (the SDC the stage-2 parity is meant to catch).
+  input  logic          inj_flip,
+  input  T              inj_mask
+`endif
 );
 
-  if ((DEPTH < 8) || ((DEPTH % N) != 0)) begin : g_depth_check
-    $error("zvt_ft_rs: DEPTH (%0d) must be a multiple of N (%0d) and >= 8", DEPTH, N);
+  if ((DEPTH < 8) || (DEPTH > 4*N) || ((DEPTH % N) != 0)) begin : g_depth_check
+    $error("zvt_ft_rs: DEPTH (%0d) must be a multiple of N (%0d), >= 8 and <= 4*N", DEPTH, N);
   end
 
   localparam PTR_W = $clog2(DEPTH);
@@ -119,6 +127,10 @@ module zvt_ft_rs #(
     end else begin
       for (int j = 0; j < M; j++)
         if (push_seq[j]) mem[wrap(int'(wptr) + j)] <= datain_seq[j];
+`ifdef VME_FT_INJECT_ON
+      if (inj_flip && (entry_count > off))
+        mem[wrap(int'(rptr) + int'(off))] <= mem[wrap(int'(rptr) + int'(off))] ^ inj_mask;
+`endif
       wptr        <= wrap(int'(wptr) + push_count);
       rptr        <= wrap(int'(rptr) + pop_count);
       off         <= CNT_W'(off_next);
@@ -143,11 +155,8 @@ module zvt_ft_rs #(
         $error("zvt_ft_rs: push into a full RS");
       if ((push & ~pushRdy) != '0)
         $error("zvt_ft_rs: push on a slot that is not ready");
-
-      // Debug: log RS state changes
-      if (iss || rel || misc_pop)
-        $display("[VME_FT_RS] %0t iss=%b rel=%b misc_pop=%b off=%0d->%0d entry_count=%0d",
-                 $time, iss, rel, misc_pop, off, off_next, entry_count);
+      if (rollback && (iss || rel || misc_pop))
+        $error("zvt_ft_rs: rollback together with iss/rel/misc_pop");
     end
   end
 `endif

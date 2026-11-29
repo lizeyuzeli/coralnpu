@@ -30,13 +30,15 @@ py_test(
         "check_commit_uniqueness_test.py",
     ],
     data = [
-        "testdata/buggy_tag15_duplicate.log",
-        "testdata/legal_5x7_and_dual_macc.log",
+        "testdata/legal_inj_old_young.log",
+        "testdata/legal_overlap_5x7.log",
+        "testdata/legal_overlap_diff_tile.log",
     ],
     env = {
         "COMMIT_UNIQUENESS_CHECKER": "$(rlocationpath :check_commit_uniqueness.py)",
-        "BUGGY_TAG15_LOG": "$(rlocationpath :testdata/buggy_tag15_duplicate.log)",
-        "LEGAL_5X7_DUAL_LOG": "$(rlocationpath :testdata/legal_5x7_and_dual_macc.log)",
+        "LEGAL_OVERLAP_LOG": "$(rlocationpath :testdata/legal_overlap_diff_tile.log)",
+        "LEGAL_5X7_LOG": "$(rlocationpath :testdata/legal_overlap_5x7.log)",
+        "LEGAL_OLD_YOUNG_LOG": "$(rlocationpath :testdata/legal_inj_old_young.log)",
     },
     main = "check_commit_uniqueness_test.py",
     deps = [
@@ -391,148 +393,9 @@ coralnpu_v2_binary(
     crt = False,
 )
 
-# zvt module-level retire backpressure test
-verilator_cocotb_model(
-    name = "zvt_retire_backpressure_model",
-    cflags = VERILATOR_BUILD_ARGS + [
-        "-DZVT_ON",
-        "-DZVTBF16FMM_ON",
-        "-DVME_FT_ON",
-        "-DTB_SUPPORT",
-    ],
-    hdl_toplevel = "zvt_retire_backpressure_wrapper",
-    trace = False,
-    verilog_sources = [
-        "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
-        ":zvt_uop_driver.sv",
-        ":zvt_retire_backpressure_wrapper.sv",
-    ],
-    vlt_tpl = ":zvt_backpressure.vlt",
-    deps = [],
-)
-
-# zvt model with fault injection enabled
-verilator_cocotb_model(
-    name = "zvt_retire_backpressure_inject_model",
-    cflags = VERILATOR_BUILD_ARGS + [
-        "-DZVT_ON",
-        "-DZVTBF16FMM_ON",
-        "-DVME_FT_ON",
-        "-DVME_FT_INJECT_ON",
-        "-DTB_SUPPORT",
-    ],
-    hdl_toplevel = "zvt_retire_backpressure_wrapper",
-    trace = False,
-    verilog_sources = [
-        "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
-        ":zvt_uop_driver.sv",
-        ":zvt_retire_backpressure_wrapper.sv",
-    ],
-    vlt_tpl = ":zvt_backpressure.vlt",
-    deps = [],
-)
-
-# BEGIN_TESTCASES_FOR_zvt_retire_backpressure_test
-ZVT_RETIRE_BACKPRESSURE_TESTCASES = [
-    "zvt_retire_backpressure_single_vtmmu",
-]
-# END_TESTCASES_FOR_zvt_retire_backpressure_test
-
-cocotb_test_suite(
-    name = "zvt_retire_backpressure_test",
-    simulators = ["verilator"],
-    testcases = ZVT_RETIRE_BACKPRESSURE_TESTCASES,
-    testcases_vname = "ZVT_RETIRE_BACKPRESSURE_TESTCASES",
-    tests_kwargs = {
-        "hdl_toplevel": "zvt_retire_backpressure_wrapper",
-        "waves": False,
-        "seed": "42",
-        "test_module": ["zvt_retire_backpressure_test.py"],
-        "deps": [
-            "@bazel_tools//tools/python/runfiles",
-        ],
-        "size": "medium",
-    },
-    verilator_model = ":zvt_retire_backpressure_model",
-)
-
-# BEGIN_TESTCASES_FOR_zvt_dual_insn_test
-ZVT_DUAL_INSN_TESTCASES = [
-    "zvt_dual_insn_mismatch_test",
-]
-# END_TESTCASES_FOR_zvt_dual_insn_test
-
-cocotb_test_suite(
-    name = "zvt_dual_insn_test",
-    simulators = ["verilator"],
-    testcases = ZVT_DUAL_INSN_TESTCASES,
-    testcases_vname = "ZVT_DUAL_INSN_TESTCASES",
-    tests_kwargs = {
-        "hdl_toplevel": "zvt_retire_backpressure_wrapper",
-        "waves": False,
-        "seed": "42",
-        "test_module": ["zvt_dual_insn_refmodel_test.py"],
-        "test_args": [
-            "+VME_FT_INJ_SITE=p1",
-            "+VME_FT_INJ_N=3",
-        ],
-        "deps": [
-            "@bazel_tools//tools/python/runfiles",
-        ],
-        "size": "large",
-    },
-    verilator_model = ":zvt_retire_backpressure_inject_model",
-)
-
-# Negative test: N=1 hits first instruction
-cocotb_test_suite(
-    name = "zvt_dual_insn_test_negative",
-    simulators = ["verilator"],
-    testcases = ZVT_DUAL_INSN_TESTCASES,
-    testcases_vname = "ZVT_DUAL_INSN_TESTCASES",
-    tests_kwargs = {
-        "hdl_toplevel": "zvt_retire_backpressure_wrapper",
-        "waves": False,
-        "seed": "42",
-        "test_module": ["zvt_dual_insn_refmodel_test.py"],
-        "test_args": [
-            "+VME_FT_INJ_SITE=p1",
-            "+VME_FT_INJ_N=1",
-        ],
-        "deps": [
-            "@bazel_tools//tools/python/runfiles",
-        ],
-        "size": "large",
-    },
-    verilator_model = ":zvt_retire_backpressure_inject_model",
-)
-
-# Dispatch interval measurement: no injection, no backpressure
-# BEGIN_TESTCASES_FOR_zvt_dispatch_interval_test
-ZVT_DISPATCH_INTERVAL_TESTCASES = [
-    "zvt_dispatch_interval_test",
-]
-# END_TESTCASES_FOR_zvt_dispatch_interval_test
-
-cocotb_test_suite(
-    name = "zvt_dispatch_interval_test",
-    simulators = ["verilator"],
-    testcases = ZVT_DISPATCH_INTERVAL_TESTCASES,
-    testcases_vname = "ZVT_DISPATCH_INTERVAL_TESTCASES",
-    tests_kwargs = {
-        "hdl_toplevel": "zvt_retire_backpressure_wrapper",
-        "waves": False,
-        "seed": "42",
-        "test_module": ["zvt_dispatch_interval_test.py"],
-        "deps": [
-            "@bazel_tools//tools/python/runfiles",
-        ],
-        "size": "medium",
-    },
-    verilator_model = ":zvt_retire_backpressure_model",  # NO injection model
-)
-
-# Dispatch interval measurement with full-core program (no injection, no backpressure)
+# Same-tile back-to-back on the full core (vme_mset_vtmmu_sequence_test, two
+# vtmmu on mt0, tm=4 -> 2 groups). Measured 12 cycles between the two g0p0 at
+# 84028c04 (single PE in flight); the RAW bound is 6.
 coralflow_test(
     name = "vme_test_ft_dispatch_interval",
     size = "medium",
@@ -548,31 +411,6 @@ coralflow_test(
         requirement("tqdm"),
         "@bazel_tools//tools/python/runfiles",
     ],
-)
-
-# Minimum dispatch interval: module-level test with second instruction sent ASAP
-# BEGIN_TESTCASES_FOR_zvt_min_dispatch_test
-ZVT_MIN_DISPATCH_TESTCASES = [
-    "zvt_min_dispatch_interval_test",
-]
-# END_TESTCASES_FOR_zvt_min_dispatch_test
-
-cocotb_test_suite(
-    name = "zvt_min_dispatch_test",
-    simulators = ["verilator"],
-    testcases = ZVT_MIN_DISPATCH_TESTCASES,
-    testcases_vname = "ZVT_MIN_DISPATCH_TESTCASES",
-    tests_kwargs = {
-        "hdl_toplevel": "zvt_retire_backpressure_wrapper",
-        "waves": False,
-        "seed": "42",
-        "test_module": ["zvt_min_dispatch_test.py"],
-        "deps": [
-            "@bazel_tools//tools/python/runfiles",
-        ],
-        "size": "medium",
-    },
-    verilator_model = ":zvt_retire_backpressure_model",
 )
 
 # zvt_ft precise completion test - verifies completion waits for all expected groups
@@ -620,3 +458,245 @@ cocotb_test_suite(
 )
 
 
+
+# --- VME FT stage 1 acceptance (05 M5): overlap, rollback, retry, trap ---
+# Directed program: 2-3 matmuls back to back with operands already in vregs.
+coralnpu_v2_binary(
+    name = "vme_ft_overlap_test",
+    srcs = ["vme_ft_overlap_test.cc"],
+    hdrs = ["vme_test_utils.h"],
+)
+
+VME_FT_TRACE_ARGS = ["+VME_FT_TRACE=vme_ft_trace.log"]
+
+# No injection: real overlap on different tiles, the same-tile RAW gap,
+# three in flight, all shapes, fp32 flags.
+coralflow_test(
+    name = "vme_ft_overlap",
+    size = "large",
+    srcs = ["vme_ft_overlap_bench.py"],
+    data = [
+        ":check_commit_uniqueness.py",
+        ":vme_ft_overlap_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    shard_count = 5,
+    targets = ["verilator"],
+    test_args = VME_FT_TRACE_ARGS,
+    testcases = [
+        "vme_ft_overlap_diff_tile_test",
+        "vme_ft_overlap_same_tile_test",
+        "vme_ft_overlap_triple_test",
+        "vme_ft_overlap_shapes_test",
+        "vme_ft_overlap_fp_test",
+    ],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# Injection cases: (target suffix, testcase, plusargs). One case per target,
+# since the plusargs pick the fault.
+VME_FT_INJ_CASES = [
+    ("old_young", "vme_ft_inj_old_young_test", [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_BLK=3",
+        "+VME_FT_INJ_GRP=3",
+    ]),
+    ("retry_ok", "vme_ft_inj_retry_ok_test", [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_ATT=3",
+    ]),
+    ("trap", "vme_ft_inj_trap_test", [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_ATT=4",
+    ]),
+    ("young", "vme_ft_inj_young_test", [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=2",
+        "+VME_FT_INJ_BLK=0",
+        "+VME_FT_INJ_GRP=0",
+    ]),
+    ("bskew", "vme_ft_inj_bskew_test", [
+        "+VME_FT_INJ_SITE=bskew",
+        "+VME_FT_INJ_BLK=1",
+        "+VME_FT_INJ_N=3",
+        "+VME_FT_INJ_BIT=5",
+    ]),
+    ("dupbuf", "vme_ft_inj_dupbuf_test", [
+        "+VME_FT_INJ_SITE=dupbuf",
+        "+VME_FT_INJ_BLK=2",
+        "+VME_FT_INJ_N=2",
+        "+VME_FT_INJ_BIT=200",
+    ]),
+    # bit 512 + 64 = first subtile-address bit of port 0
+    ("dupbuf_addr", "vme_ft_inj_dupbuf_addr_test", [
+        "+VME_FT_INJ_SITE=dupbuf",
+        "+VME_FT_INJ_BLK=0",
+        "+VME_FT_INJ_N=2",
+        "+VME_FT_INJ_BIT=576",
+    ]),
+    ("done", "vme_ft_inj_done_test", [
+        "+VME_FT_INJ_SITE=done",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_BLK=0",
+        "+VME_FT_INJ_GRP=2",
+        "+VME_FT_INJ_BIT=0",
+    ]),
+    ("rs", "vme_ft_inj_rs_test", [
+        "+VME_FT_INJ_SITE=rs",
+        "+VME_FT_INJ_N=1",
+        "+VME_FT_INJ_BIT=0",
+    ]),
+    ("rs_mid", "vme_ft_inj_rs_mid_test", [
+        "+VME_FT_INJ_SITE=rs_mid",
+        "+VME_FT_INJ_N=1",
+        "+VME_FT_INJ_BIT=0",
+    ]),
+    ("fp_replay", "vme_ft_inj_fp_replay_test", [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_BLK=0",
+        "+VME_FT_INJ_GRP=1",
+    ]),
+]
+
+[coralflow_test(
+    name = "vme_ft_inj_" + suffix,
+    size = "large",
+    srcs = ["vme_ft_overlap_bench.py"],
+    data = [
+        ":check_commit_uniqueness.py",
+        ":vme_ft_overlap_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    targets = ["verilator"],
+    test_args = VME_FT_TRACE_ARGS + args,
+    testcases = [testcase],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_inject_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+) for suffix, testcase, args in VME_FT_INJ_CASES]
+
+test_suite(
+    name = "vme_ft_stage1",
+    tests = [":vme_ft_overlap_verilator"] + [
+        ":vme_ft_inj_" + suffix + "_verilator"
+        for suffix, _, _ in VME_FT_INJ_CASES
+    ],
+)
+
+# Module level: the real RS + zvt (05 M5). External flush in a rollback
+# drain, and retire backpressure across a younger rollback.
+verilator_cocotb_model(
+    name = "zvt_ft_unit_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_INJECT_ON",
+        "-DTB_SUPPORT",
+    ],
+    hdl_toplevel = "zvt_ft_unit_wrapper",
+    trace = False,
+    verilog_sources = [
+        "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+        ":zvt_ft_unit_wrapper.sv",
+    ],
+    vlt_tpl = ":zvt_ft_unit.vlt",
+    deps = [],
+)
+
+[cocotb_test_suite(
+    name = "zvt_ft_unit_" + suffix,
+    simulators = ["verilator"],
+    testcases = [testcase],
+    testcases_vname = "",
+    tests_kwargs = {
+        "hdl_toplevel": "zvt_ft_unit_wrapper",
+        "waves": False,
+        "seed": "42",
+        "test_module": ["zvt_ft_unit_test.py"],
+        "test_args": ["+VME_FT_TRACE=zvt_ft_unit_trace.log"] + args,
+        "data": [":check_commit_uniqueness.py"],
+        "deps": [
+            "@bazel_tools//tools/python/runfiles",
+        ],
+        "size": "medium",
+    },
+    verilator_model = ":zvt_ft_unit_model",
+) for suffix, testcase, args in [
+    ("flush", "zvt_ft_unit_flush_in_drain_test", [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_BLK=3",
+        "+VME_FT_INJ_GRP=3",
+    ]),
+    ("backpressure", "zvt_ft_unit_backpressure_test", [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=2",
+    ]),
+]]
+
+# RVV FT + VME FT in one build: official cases, and the VME trap case (the
+# VME trap must still reach trap_valid_o with the RVV FT trap path present).
+coralflow_test(
+    name = "vme_test_ft_rvvft",
+    size = "large",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_altfmt_test",
+        ":vme_decode_test",
+        ":vme_load_store_test",
+        ":vme_matmul_test",
+        ":vme_mset_test",
+        ":vme_mset_vtmmu_sequence_test",
+        ":vme_mstatus_ms_test",
+        ":vme_mtwiden_test",
+        ":vme_rvvi_mtype_retire_test",
+        ":vme_rvvi_v0_writeback_test",
+        ":vme_transpose_test",
+        ":vme_vset_mtype_reset_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    shard_count = 4,
+    tags = ["manual"],
+    targets = ["verilator"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_rvvft_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+coralflow_test(
+    name = "vme_ft_inj_trap_rvvft",
+    size = "large",
+    srcs = ["vme_ft_overlap_bench.py"],
+    data = [
+        ":check_commit_uniqueness.py",
+        ":vme_ft_overlap_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    targets = ["verilator"],
+    test_args = VME_FT_TRACE_ARGS + [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_ATT=4",
+    ],
+    testcases = ["vme_ft_inj_trap_test"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_rvvft_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)

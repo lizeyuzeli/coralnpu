@@ -195,6 +195,28 @@ verilator_cocotb_model(
     ],
 )
 
+# RVV FT and VME FT together (04 §4.3 compile combination 6): both traps
+# share RvvCore.trap_valid_o.
+verilator_cocotb_model(
+    name = "vme_core_mini_axi_ft_rvvft_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_INJECT_ON",
+        "-DRVV_FT_ON",
+        "-DRVV_FT_INJECT_ON",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    trace = False,
+    verilog_source = "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+    deps = [
+        "//hdl/verilog:sram_backdoor",
+    ],
+)
+
 # Same with the RS at depth 8 (04 §4.3 compile combination 4).
 verilator_cocotb_model(
     name = "vme_core_mini_axi_ft_d8_model",

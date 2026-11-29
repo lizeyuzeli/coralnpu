@@ -1,303 +1,355 @@
 #!/usr/bin/env python3
-"""跨重放尝试的累加元素提交唯一性检查器。
+"""VME FT trace checker: in-order commit, attribution, footprint, uniqueness.
 
-检查单位：同一条逻辑指令（G0P0_DISPATCH 到 RT_HANDSHAKE）内，
-同一个物理元素 (blk, port, elem, mt, sub) 只能被 VME_FT_COMMIT 写一次。
-跨指令写同一地址是合法的（如双乘加）。
+Input is the [VME_FT_*] / [VME_RT_*] trace written by the FT RTL (stdout or
++VME_FT_TRACE=<file>), with one [VME_FT_SPEC] line per PE instruction of the
+run, in program order, written by the bench:
 
-退出码：
-  0  全部合法，且定向期望都满足
-  1  发现重复提交，或缺注错、缺重放、缺应提交元素
-  2  输入/用法错误
+  [VME_FT_SPEC] seq=<k> tile=<t> tm=<m> tn=<n>
+
+Every check works on the instruction a line names, not on "the last one
+issued":
+
+  ISSUE      g0p0 accepted by block 0: tag, slot, attempt, tile, groups.
+             attempt 0 opens a new instruction (the next SPEC entry), a
+             higher attempt must continue an open one with attempt + 1.
+  COMMIT     an element actually written into zvt_mt, with tag and attempt.
+             It must belong to an open instruction, come from its current
+             attempt, land inside that instruction's footprint (computed
+             here from tile/tm/tn, independently of the RTL), not repeat an
+             element already committed by an earlier attempt, and every older
+             instruction must have passed its check on an earlier cycle.
+  PASS       the head passed: it must be the oldest unpassed instruction.
+  HANDSHAKE  retire: PE retires must be the oldest passed, once each.
+
+At the end every passed instruction must have committed exactly its
+footprint. Exit codes: 0 legal, 1 violation found, 2 usage/input error.
 """
 
 import re
 import sys
-from collections import defaultdict
 
-RE_INJECT = re.compile(r"\[VME_FT\]\s+(\d+)\s+inject site=")
-RE_ROLLBACK = re.compile(
-    r"\[VME_FT_ROLLBACK\]\s+(\d+)\s+ROLLBACK pulse")
+TE = 16
+GROUPS = 4
 
-# --- regex patterns for the three event types ---
-RE_DISPATCH = re.compile(
-    r"\[VME_FT_G0P0_DISPATCH\]\s+(\d+)\s+.*?tag=(\d+)")
-RE_HANDSHAKE = re.compile(
-    r"\[VME_RT_HANDSHAKE\]\s+(\d+)\s+PC=(0x[0-9a-fA-F]+)\s+rob_tag=(\d+)")
-RE_COMMIT = re.compile(
-    r"\[VME_FT_COMMIT\]\s+(\d+)\s+"
-    r"blk=(\d+)\s+port=(\d+)\s+elem=(\d+)\s+bytes=(\d+)\s+"
-    r"mt=(\d+)\s+sub=(\d+)\s+data=(0x[0-9a-fA-F]+)\s+"
-    r"grp=(\d+)\s+slot=(\d+)")
-
-# ---------------------------------------------------------------------------
-
-class InstructionContext:
-    """Tracks commits within one logical instruction dispatch window."""
-
-    def __init__(self, tag, dispatch_time, lineno):
-        self.tag = tag
-        self.dispatch_time = dispatch_time
-        self.dispatch_lineno = lineno
-        # key: (blk, port, elem, mt, sub)
-        # value: dict with first commit info
-        self.committed = {}
-        self.duplicates = []
-        self.attempts = 1
-        self.injects = 0
-        self.rollbacks = 0
-
-    def record_commit(self, time, lineno, blk, port, elem, mt, sub,
-                      data, grp, slot, bytecnt):
-        addr = (blk, port, elem, mt, sub)
-        if addr in self.committed:
-            first = self.committed[addr]
-            self.duplicates.append({
-                "addr": addr,
-                "first_time": first["time"],
-                "first_line": first["lineno"],
-                "first_slot": first["slot"],
-                "first_data": first["data"],
-                "dup_time": time,
-                "dup_line": lineno,
-                "dup_slot": slot,
-                "dup_data": data,
-            })
-        else:
-            self.committed[addr] = {
-                "time": time,
-                "lineno": lineno,
-                "slot": slot,
-                "data": data,
-                "grp": grp,
-                "bytes": bytecnt,
-            }
-
-    @property
-    def commit_count(self):
-        return len(self.committed)
-
-    @property
-    def commit_bytes(self):
-        return sum(info["bytes"] for info in self.committed.values())
+_KV = re.compile(r"(\w+)=(0x[0-9a-fA-F]+|[-\w,.]+)")
+_HEAD = re.compile(r"^\[(VME_FT_\w+|VME_RT_\w+|VME_FT)\]\s+(\d+)\s*(.*)$")
 
 
-def check_log(filepath):
-    """Parse *filepath* and return (instructions, all_duplicates)."""
-    instructions = []
-    current = None  # type: InstructionContext | None
-
-    # tag -> open InstructionContext (may have been replayed)
-    open_by_tag = {}
-
-    with open(filepath) as f:
-        for lineno, line in enumerate(f, 1):
-            # --- dispatch: same tag = replay of existing instruction ---
-            m = RE_DISPATCH.search(line)
-            if m:
-                tag = int(m.group(2))
-                time = int(m.group(1))
-                if tag in open_by_tag:
-                    # Replay attempt — keep the same context so duplicates
-                    # across attempts are detected.
-                    current = open_by_tag[tag]
-                    current.attempts += 1
-                else:
-                    current = InstructionContext(tag, time, lineno)
-                    instructions.append(current)
-                    open_by_tag[tag] = current
-                continue
-
-            # --- handshake closes the instruction for that tag ---
-            m = RE_HANDSHAKE.search(line)
-            if m:
-                retire_tag = int(m.group(3))
-                if retire_tag in open_by_tag:
-                    del open_by_tag[retire_tag]
-                    if current is not None and current.tag == retire_tag:
-                        current = None
-                continue
-
-            # --- inject / rollback belong to the open instruction ---
-            if current is not None and RE_INJECT.search(line):
-                current.injects += 1
-                continue
-            if current is not None and RE_ROLLBACK.search(line):
-                current.rollbacks += 1
-                continue
-
-            # --- commit within the current instruction ---
-            m = RE_COMMIT.search(line)
-            if m and current is not None:
-                current.record_commit(
-                    time=int(m.group(1)),
-                    lineno=lineno,
-                    blk=int(m.group(2)),
-                    port=int(m.group(3)),
-                    elem=int(m.group(4)),
-                    mt=int(m.group(6)),
-                    sub=int(m.group(7)),
-                    data=m.group(8),
-                    grp=int(m.group(9)),
-                    slot=int(m.group(10)),
-                    bytecnt=int(m.group(5)),
-                )
-
-    all_dups = []
-    for insn in instructions:
-        for d in insn.duplicates:
-            all_dups.append({**d, "tag": insn.tag,
-                             "dispatch_time": insn.dispatch_time})
-    return instructions, all_dups
+def _int(v):
+    return int(v, 16) if v.startswith("0x") else int(v)
 
 
-def print_report(instructions, duplicates):
-    """Print a human-readable summary."""
-    total_commits = sum(i.commit_count for i in instructions)
-    total_bytes = sum(i.commit_bytes for i in instructions)
-    print(f"Instructions: {len(instructions)}  "
-          f"Total unique commits: {total_commits}  "
-          f"Total bytes: {total_bytes}")
-
-    for insn in instructions:
-        print(f"  tag={insn.tag}  dispatch@{insn.dispatch_time}  "
-              f"attempts={insn.attempts}  injects={insn.injects}  "
-              f"commits={insn.commit_count}  bytes={insn.commit_bytes}  "
-              f"dups={len(insn.duplicates)}")
-
-    if duplicates:
-        print(f"\nFAIL: {len(duplicates)} duplicate commit(s) detected:")
-        for d in duplicates:
-            blk, port, elem, mt, sub = d["addr"]
-            print(f"  tag={d['tag']}  addr=(blk={blk} port={port} "
-                  f"elem={elem} mt={mt} sub={sub})")
-            print(f"    first: line {d['first_line']}  "
-                  f"time={d['first_time']}  slot={d['first_slot']}  "
-                  f"data={d['first_data']}")
-            print(f"    dup:   line {d['dup_line']}  "
-                  f"time={d['dup_time']}  slot={d['dup_slot']}  "
-                  f"data={d['dup_data']}")
-    else:
-        print("\nPASS: no duplicate element commits within any instruction.")
-
-
-def find_insn(instructions, tag, dispatch_time):
-    """Return the one instruction with this tag and first dispatch time."""
-    matches = [
-        insn for insn in instructions
-        if insn.tag == tag and insn.dispatch_time == dispatch_time
-    ]
-    if len(matches) != 1:
+def parse_line(line):
+    """Return (kind, time, fields) for a trace line, or None."""
+    line = line.strip()
+    m = _HEAD.match(line)
+    if not m:
+        if line.startswith("[VME_FT_SPEC]"):
+            f = dict(_KV.findall(line))
+            return ("VME_FT_SPEC", -1, f)
         return None
-    return matches[0]
+    kind, time, rest = m.group(1), int(m.group(2)), m.group(3)
+    fields = dict(_KV.findall(rest))
+    if kind == "VME_FT" and "inject" in rest:
+        kind = "VME_FT_INJECT"
+    return (kind, time, fields)
 
 
-def check_directed(instructions, duplicates):
-    """Directed acceptance for the two signed-off legal regressions.
+def expected_groups(tm, tn):
+    """Groups per block, as zvt_pe_array computes them (TE=16)."""
+    tm1, tn1 = tm - 1, tn - 1
+    n0 = GROUPS if tm1 >= TE // 2 else ((tm1 >> 1) & 3) + 1
+    n2 = ((tm1 >> 1) & 3) + 1
+    hi_a, hi_b = tm1 >= TE // 2, tn1 >= TE // 2
+    return (n0, n0 if hi_b else 0, n2 if hi_a else 0, n2 if (hi_a and hi_b) else 0)
 
-    5x7: one logical instruction, one inject and one replay, 35 distinct
-    elements and 140 bytes.
-    4x4 dual macc: two logical instructions, each committing 16 elements
-    once, 128 bytes together. Rewriting the same address on the second
-    instruction is legal and must not be counted as a duplicate.
+
+def footprint(tile, tm, tn):
+    """Every (blk, grp, port, elem, mt, sub) a matmul C[:tm,:tn] writes.
+
+    Derived from the tile layout (TEW=32, 16x16 accumulator in 4 MTs), not
+    from the RTL's write-address logic: block = (row half, col half), two
+    rows per group, a port covers two columns of both rows, element
+    {row[0], col[0]} inside the port.
     """
-    errors = []
-    if duplicates:
-        errors.append(f"{len(duplicates)} duplicate commit(s)")
+    out = set()
+    for r in range(tm):
+        for c in range(tn):
+            bh, bc = int(r >= TE // 2), int(c >= TE // 2)
+            rr, cc = r % (TE // 2), c % (TE // 2)
+            grp, i = rr // 2, rr % 2
+            port = cc // 2
+            elem = 2 * i + (cc % 2)
+            mt = 4 * (tile >> 2) + 2 * bh + ((cc >> 1) & 1)
+            sub = 2 * bc + 4 * grp + (cc >> 2)
+            out.add((2 * bh + bc, grp, port, elem, mt, sub))
+    return out
 
-    five = find_insn(instructions, tag=4, dispatch_time=3430000)
-    if five is None:
-        errors.append("5x7 instruction tag=4 dispatch@3430000 missing")
-    else:
-        if five.injects < 1:
-            errors.append(
-                f"5x7 missing inject (injects={five.injects})")
-        if five.attempts < 2:
-            errors.append(
-                f"5x7 missing replay (attempts={five.attempts})")
-        if five.commit_count != 35 or five.commit_bytes != 140:
-            errors.append(
-                f"5x7 expected 35 elements / 140 bytes, got "
-                f"{five.commit_count} / {five.commit_bytes}")
 
-    first = find_insn(instructions, tag=15, dispatch_time=246250)
-    second = find_insn(instructions, tag=2, dispatch_time=288750)
-    dual = []
-    for label, insn in (("first", first), ("second", second)):
+class Insn:
+    def __init__(self, seq, tag, spec, time, cyc):
+        self.seq = seq
+        self.tag = tag
+        self.spec = spec
+        self.att = 0
+        self.issues = [(time, cyc, 0)]
+        self.pass_time = None
+        self.pass_cyc = None
+        self.retired = 0
+        self.retire_time = None
+        self.committed = {}
+        self.expected = footprint(spec["tile"], spec["tm"],
+                                  spec["tn"]) if spec else None
+
+    @property
+    def first_issue_cyc(self):
+        return self.issues[0][1]
+
+    def __repr__(self):
+        return f"insn#{self.seq}(tag={self.tag})"
+
+
+class Trace:
+    """Replays one run's trace and records violations."""
+
+    def __init__(self, lines):
+        self.errors = []
+        self.specs = []
+        self.insns = []
+        self.open = {}  # tag -> Insn not yet retired
+        self.injects = []
+        self.drains = []
+        self.rollbacks = []
+        self.traps = []
+        self.l1_traps = []
+        self.mismatches = []
+        self.flushes = []
+        self.flushed_insns = []
+        self.events = []
+        evs = []
+        for n, line in enumerate(lines, 1):
+            p = parse_line(line)
+            if p is None:
+                continue
+            kind, time, f = p
+            if kind == "VME_FT_SPEC":
+                self.specs.append({
+                    "tile": int(f["tile"]),
+                    "tm": int(f["tm"]),
+                    "tn": int(f["tn"])
+                })
+                continue
+            evs.append((time, n, kind, f, line.strip()))
+        evs.sort(key=lambda e: (e[0], e[1]))
+        for time, n, kind, f, raw in evs:
+            self.events.append((time, kind, f, raw))
+            getattr(self, "_on_" + kind, self._ignore)(time, n, f, raw)
+        self._finish()
+
+    def _err(self, n, msg):
+        self.errors.append(f"line {n}: {msg}")
+
+    def _ignore(self, *_):
+        pass
+
+    def _oldest_unpassed(self):
+        for i in self.insns:
+            if i.pass_cyc is None:
+                return i
+        return None
+
+    def _on_VME_FT_ISSUE(self, time, n, f, raw):
+        tag, att, cyc = int(f["tag"]), int(f["att"]), int(f["cyc"])
+        if att == 0:
+            if tag in self.open:
+                self._err(n, f"tag {tag} issued as new while {self.open[tag]} is open")
+            seq = len(self.insns) + len(self.flushed_insns)
+            spec = self.specs[seq] if seq < len(self.specs) else None
+            if self.specs and spec is None:
+                self._err(n, f"PE instruction #{seq} (tag {tag}) has no SPEC entry")
+            insn = Insn(seq, tag, spec, time, cyc)
+            self.insns.append(insn)
+            self.open[tag] = insn
+            if spec:
+                if int(f["tile"]) != spec["tile"]:
+                    self._err(n, f"{insn} issued tile {f['tile']}, spec {spec['tile']}")
+                exp = tuple(int(x) for x in f["exp"].split(","))
+                want = expected_groups(spec["tm"], spec["tn"])
+                if exp != want:
+                    self._err(n, f"{insn} expected groups {exp}, spec {want}")
+        else:
+            insn = self.open.get(tag)
+            if insn is None:
+                self._err(n, f"reissue (att {att}) of tag {tag} that is not open")
+                return
+            if att != insn.att + 1:
+                self._err(n, f"{insn} reissued as attempt {att} after {insn.att}")
+            if insn.pass_cyc is not None:
+                self._err(n, f"{insn} reissued after it passed")
+            insn.att = att
+            insn.issues.append((time, cyc, att))
+
+    def _on_VME_FT_COMMIT(self, time, n, f, raw):
+        tag, att, cyc = int(f["tag"]), int(f["att"]), int(f["cyc"])
+        insn = self.open.get(tag)
         if insn is None:
-            errors.append(f"4x4 {label} instruction missing")
-            continue
-        dual.append(insn)
-        if insn.commit_count != 16 or insn.commit_bytes != 64:
-            errors.append(
-                f"4x4 {label} tag={insn.tag} expected 16 elements / "
-                f"64 bytes, got {insn.commit_count} / {insn.commit_bytes}")
-    if first is not None and first.attempts < 2:
-        errors.append(
-            f"4x4 first instruction missing replay "
-            f"(attempts={first.attempts})")
-    if first is not None and first.injects < 1:
-        errors.append(
-            f"4x4 first instruction missing inject "
-            f"(injects={first.injects})")
-    if len(dual) == 2:
-        total = sum(insn.commit_bytes for insn in dual)
-        if total != 128:
-            errors.append(f"4x4 expected 128 bytes total, got {total}")
-    return errors
+            self._err(n, f"commit names tag {tag}, no such open instruction")
+            return
+        if att != insn.att:
+            self._err(n, f"{insn} commit from attempt {att}, current attempt {insn.att}")
+        if insn.pass_cyc is not None and cyc > insn.pass_cyc + 1:
+            self._err(n, f"{insn} commit at cyc {cyc}, after it passed at {insn.pass_cyc}")
+        for older in self.insns[:self.insns.index(insn)]:
+            if older.pass_cyc is None or older.pass_cyc >= cyc:
+                self._err(n, f"{insn} wrote the tile at cyc {cyc} before older "
+                          f"{older} passed (pass cyc {older.pass_cyc})")
+                break
+        key = tuple(int(f[k]) for k in ("blk", "grp", "port", "elem", "mt", "sub"))
+        if insn.expected is not None and key not in insn.expected:
+            self._err(n, f"{insn} commit outside its footprint: blk/grp/port/elem/mt/sub={key}")
+        if key in insn.committed:
+            first = insn.committed[key]
+            self._err(n, f"{insn} element {key} committed twice: line {first[0]} "
+                      f"(att {first[1]}) and line {n} (att {att})")
+        else:
+            insn.committed[key] = (n, att, f["data"], cyc)
+
+    def _on_VME_FT_PASS(self, time, n, f, raw):
+        tag, att, cyc = int(f["tag"]), int(f["att"]), int(f["cyc"])
+        insn = self.open.get(tag)
+        if insn is None:
+            self._err(n, f"pass of tag {tag}, no such open instruction")
+            return
+        oldest = self._oldest_unpassed()
+        if oldest is not insn:
+            self._err(n, f"{insn} passed before older {oldest}")
+        if att != insn.att:
+            self._err(n, f"{insn} passed with attempt {att}, current {insn.att}")
+        if insn.pass_cyc is not None:
+            self._err(n, f"{insn} passed twice")
+        insn.pass_cyc, insn.pass_time = cyc, time
+
+    def _on_VME_RT_HANDSHAKE(self, time, n, f, raw):
+        if int(f.get("isPe", "0")) != 1:
+            return
+        tag = int(f["rob_tag"])
+        cand = [i for i in self.insns if i.pass_cyc is not None and i.retired == 0]
+        if not cand:
+            self._err(n, f"PE retire of tag {tag} with no checked instruction waiting")
+            return
+        if cand[0].tag != tag:
+            self._err(n, f"PE retire of tag {tag}, oldest checked is {cand[0]}")
+            return
+        cand[0].retired += 1
+        cand[0].retire_time = time
+        self.open.pop(tag, None)
+
+    def _on_VME_FT_FLUSH(self, time, n, f, raw):
+        # trap flush: everything not yet retired is dropped (the tile is not
+        # rolled back, software reruns); those instructions leave the order
+        self.flushes.append((time, f, raw))
+        for i in list(self.open.values()):
+            i.flushed = True
+        self.insns = [i for i in self.insns if not getattr(i, "flushed", False)]
+        self.flushed_insns.extend(self.open.values())
+        self.open = {}
+
+    def _on_VME_FT_INJECT(self, time, n, f, raw):
+        self.injects.append((time, f, raw))
+
+    def _on_VME_FT_DRAIN(self, time, n, f, raw):
+        self.drains.append((time, f, raw))
+
+    def _on_VME_FT_ROLLBACK(self, time, n, f, raw):
+        self.rollbacks.append((time, f, raw))
+
+    def _on_VME_FT_TRAP(self, time, n, f, raw):
+        self.traps.append((time, f, raw))
+
+    def _on_VME_FT_L1_TRAP(self, time, n, f, raw):
+        self.l1_traps.append((time, f, raw))
+
+    def _on_VME_FT_MISMATCH(self, time, n, f, raw):
+        self.mismatches.append((time, f, raw))
+
+    def _on_VME_FT_ORPHAN(self, time, n, f, raw):
+        self._err(n, "compare for a slot that is neither head nor handover")
+
+    def _on_VME_FT_PROTO(self, time, n, f, raw):
+        self._err(n, "dupBuf protocol error")
+
+    def _finish(self):
+        n_issued = len(self.insns) + len(self.flushed_insns)
+        if self.specs and n_issued != len(self.specs):
+            self.errors.append(f"{len(self.specs)} SPEC entries, "
+                               f"{n_issued} PE instructions issued")
+        for i in self.insns:
+            if i.pass_cyc is None:
+                continue
+            if i.expected is not None:
+                missing = i.expected - set(i.committed)
+                if missing:
+                    self.errors.append(f"{i} passed but never committed "
+                                       f"{len(missing)} element(s), e.g. {sorted(missing)[:3]}")
+            if i.retired > 1:
+                self.errors.append(f"{i} retired {i.retired} times")
+
+    # --- report ---
+    def summary(self):
+        out = []
+        for i in self.insns:
+            out.append(
+                f"{i} tile={i.spec['tile'] if i.spec else '?'} "
+                f"attempts={i.att + 1} first_g0p0_cyc={i.first_issue_cyc} "
+                f"pass_cyc={i.pass_cyc} commits={len(i.committed)} "
+                f"retired={i.retired}")
+        out.append(f"injects={len(self.injects)} drains={len(self.drains)} "
+                   f"rollbacks={len(self.rollbacks)} traps={len(self.traps)} "
+                   f"l1_traps={len(self.l1_traps)}")
+        return "\n".join(out)
+
+
+def check_lines(lines):
+    return Trace(lines)
 
 
 def main():
     args = sys.argv[1:]
     if not args or args[0].startswith("--"):
-        print(
-            f"Usage: {sys.argv[0]} <log_file> [--expect-fail] [--directed]",
-            file=sys.stderr,
-        )
+        print(f"Usage: {sys.argv[0]} <trace> [--expect-fail] [--require-retire]",
+              file=sys.stderr)
         sys.exit(2)
-
-    filepath = args[0]
-    expect_fail = "--expect-fail" in args
-    directed = "--directed" in args
-
     try:
-        instructions, duplicates = check_log(filepath)
+        with open(args[0]) as fh:
+            tr = Trace(fh.readlines())
     except FileNotFoundError:
-        print(f"Error: file not found: {filepath}", file=sys.stderr)
+        print(f"Error: file not found: {args[0]}", file=sys.stderr)
         sys.exit(2)
-
-    if not instructions:
-        print("Error: no PE dispatch events found in log", file=sys.stderr)
+    if not tr.insns:
+        print("Error: no PE instruction issue events in trace", file=sys.stderr)
         sys.exit(2)
-
-    print_report(instructions, duplicates)
-
-    errors = []
-    if duplicates:
-        errors.append(f"{len(duplicates)} duplicate commit(s)")
-    if directed:
-        errors = check_directed(instructions, duplicates)
-        if not errors:
-            print(
-                "DIRECTED PASS: 5x7 is 35 elements / 140 bytes; "
-                "4x4 is two instructions of 16 elements, 128 bytes total."
-            )
-
-    if expect_fail:
+    errors = list(tr.errors)
+    if "--require-retire" in args:
+        for i in tr.insns:
+            if i.retired != 1:
+                errors.append(f"{i} retired {i.retired} times, expected once")
+    print(tr.summary())
+    if "--expect-fail" in args:
         if errors:
-            print("\n(--expect-fail) Failure detected as expected:")
-            for err in errors:
-                print(f"  {err}")
+            print("(--expect-fail) violations found as expected:")
+            for e in errors:
+                print("  " + e)
             sys.exit(0)
-        print("\n(--expect-fail) Expected a failure but the log passed.",
+        print("(--expect-fail) expected a violation but the trace is legal",
               file=sys.stderr)
         sys.exit(1)
-
     if errors:
-        print("\nFAIL:")
-        for err in errors:
-            print(f"  {err}")
+        print("FAIL:")
+        for e in errors:
+            print("  " + e)
         sys.exit(1)
+    print("PASS")
     sys.exit(0)
 
 

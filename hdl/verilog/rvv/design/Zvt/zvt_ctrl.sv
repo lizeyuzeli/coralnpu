@@ -6,7 +6,8 @@ module zvt_ctrl (
   clk,
   rst_n,
 `ifdef VME_FT_ON
-  ftInFlight,
+  flush,
+  ftRtPushEn,
 `endif
   uopVld,
   uop,
@@ -53,9 +54,12 @@ module zvt_ctrl (
   input  logic                      clk;
   input  logic                      rst_n;
 `ifdef VME_FT_ON
-  input  logic                      ftInFlight;
+  input  logic                      flush;
+  // the PE instruction completing issue now has not been put in rtCmd yet
+  // (a reissue after rollback already has its entry)
+  input  logic                      ftRtPushEn;
 `endif
-  //
+  // 
   input  logic    [`ZVT_LMUL-1:0]   uopVld;
   input  ZVT_RS_t [`ZVT_LMUL-1:0]   uop;
   output logic    [`ZVT_LMUL-1:0]   uopRdy;
@@ -146,13 +150,7 @@ module zvt_ctrl (
 
   // dispatch to PE
   always_comb begin
-`ifdef VME_FT_ON
-    // M3 diagnostic: block new PE from starting when another PE is in flight
-    // This prevents same instruction from being executed twice when RS cannot advance
-    peCmdVld = {(`ZVT_LMUL-1)'(0), isPe[0] && rtCmdRdy && !ftInFlight};
-`else
     peCmdVld = {(`ZVT_LMUL-1)'(0), isPe[0] && rtCmdRdy};
-`endif
     for(int i=1; i<`ZVT_LMUL; i++) peCmdVld[i] = peCmdVld[i-1] && isPe[i];
   end  
   
@@ -452,8 +450,14 @@ module zvt_ctrl (
   assign cntCr  = cnt==cntMax;
   assign cntEn  = isZero;
 
+`ifdef VME_FT_ON
+  // also cleared on flush, so a vtzero cut short does not resume mid-tile
+  cdffr #(.T(logic [$clog2(`PROCESS_DELAY)-1:0]))
+  counter (.q(cnt), .clk(clk), .rst_n(rst_n), .e(cntEn), .c(cntCr || flush), .d(cnt+($clog2(`PROCESS_DELAY))'('d1)));
+`else
   cdffr #(.T(logic [$clog2(`PROCESS_DELAY)-1:0]))
   counter (.q(cnt), .clk(clk), .rst_n(rst_n), .e(cntEn), .c(cntCr), .d(cnt+($clog2(`PROCESS_DELAY))'('d1)));
+`endif
 
   logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE-1:0]        zeroWriteEn;  
   logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_MT)-1:0]      zeroWriteMtIdx;
@@ -703,12 +707,13 @@ module zvt_ctrl (
     endcase
   end
 
-  // retire cmd information
-  // Keep original behavior for now - synchronization needs deeper investigation
-  // M4: Under VME_FT_ON, PE instructions push to rtCmd on first issue only.
-  // On rollback/retry, the PE instruction stays in rtCmd (not popped yet),
-  // so we don't push again. This avoids duplicate push.
-  assign rtCmdVld = isPe[0] ? &(peCmdVld&peCmdRdy) : !isMv2Rvv & uopVld[0] & uopRdy[0] & uop[0].last_uop_valid;
+  // retire cmd information 
+`ifdef VME_FT_ON
+  // PE: one rtCmd entry per instruction, on its first issue only.
+  assign rtCmdVld         = isPe[0] ? &(peCmdVld&peCmdRdy) & ftRtPushEn : !isMv2Rvv & uopVld[0] & uopRdy[0] & uop[0].last_uop_valid;
+`else
+  assign rtCmdVld         = isPe[0] ? &(peCmdVld&peCmdRdy) : !isMv2Rvv & uopVld[0] & uopRdy[0] & uop[0].last_uop_valid;
+`endif
 `ifdef TB_SUPPORT
   assign rtCmd.inst_pc    = uop[0].uop_pc;
 `endif

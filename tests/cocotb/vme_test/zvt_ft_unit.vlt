@@ -1,0 +1,4 @@
+`verilator_config
+
+// zvt_ft_unit_wrapper: ports for cocotb
+public -module "zvt_ft_unit_wrapper" -var "*"

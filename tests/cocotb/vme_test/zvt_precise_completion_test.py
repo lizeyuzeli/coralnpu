@@ -237,13 +237,6 @@ class ReceiveChecker:
         )
         self.records.append(rec)
 
-        # ft_pass is judged against the set as it stood before this edge's
-        # receive, i.e. the state the DUT had when it raised ft_pass.
-        if rec["ft_pass"]:
-            self.completions.append(dict(rec, outstanding=sorted(self.expected)))
-            if self.expected:
-                self._violation(rec, "ft_pass while expected groups outstanding")
-
         if rec["multi"]:
             self.errors.append(f"cycle {rec['cycle']}: more than one block wrote")
         if rec["bad"]:
@@ -270,10 +263,17 @@ class ReceiveChecker:
                 f"[RX cycle={rec['cycle']}] blk={rec['blk']} grp={rec['grp']} {tag} "
                 f"match={rec['match']} db_vld=0b{rec['db_vld']:04b} "
                 f"ft_pass={rec['ft_pass']} outstanding={len(self.expected)}")
-        elif rec["ft_pass"]:
+        # ft_pass is judged after this edge's receive: zvt_ft completes in the
+        # cycle the last expected p1 compares equal (the handover to the next
+        # instruction needs that), so a group whose matching p1 is sampled on
+        # the same edge counts as seen. Anything else outstanding is premature.
+        if rec["ft_pass"]:
+            self.completions.append(dict(rec, outstanding=sorted(self.expected)))
+            if self.expected:
+                self._violation(rec, "ft_pass while expected groups outstanding")
             d._log.info(
                 f"[FT_PASS cycle={rec['cycle']}] db_vld=0b{rec['db_vld']:04b} "
-                f"outstanding={sorted(self.completions[-1]['outstanding'])}")
+                f"outstanding={sorted(self.expected)}")
         return rec
 
     def window(self, c0, c1):
@@ -404,7 +404,9 @@ async def zvt_precise_completion_multiblock_4_4_2_2_test(dut):
 
     assert len(chk.completions) == 1, f"D: {len(chk.completions)} completions"
     c = chk.completions[0]
-    assert c["cycle"] > p1_cycle and c["outstanding"] == [] and c["db_vld"] == 0, \
+    # completion on the edge that samples (3,1)'s p1, dupBuf still holding
+    # that p0 before the edge
+    assert c["cycle"] == p1_cycle and c["outstanding"] == [] and c["db_vld"] == 0b1000, \
         f"D: completion {c} vs p1 at {p1_cycle}"
     log.info("PASS: A/B/C/D satisfied; single completion at cycle %d", c["cycle"])
 
