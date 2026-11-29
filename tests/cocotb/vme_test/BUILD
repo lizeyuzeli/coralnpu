@@ -809,3 +809,236 @@ cocotb_test_suite(
     },
     verilator_model = ":rvv_core_ft_trap_arb_model",
 )
+
+# --- 05 M7: RS payload parity (VME_FT_RSPAR_ON, 04 §4.2 part 2) ---
+VME_DATA = [
+    ":vme_altfmt_test",
+    ":vme_decode_test",
+    ":vme_load_store_test",
+    ":vme_matmul_test",
+    ":vme_mset_test",
+    ":vme_mset_vtmmu_sequence_test",
+    ":vme_mstatus_ms_test",
+    ":vme_mtwiden_test",
+    ":vme_rvvi_mtype_retire_test",
+    ":vme_rvvi_v0_writeback_test",
+    ":vme_transpose_test",
+    ":vme_vset_mtype_reset_test",
+]
+
+# No injection: the 20 official cases with parity on (no false trap), with
+# the injection hooks compiled in, at RS depth 8, and with RVV FT.
+[coralflow_test(
+    name = name,
+    size = "large",
+    srcs = ["vme_test_bench.py"],
+    data = VME_DATA,
+    hdl_toplevel = "VmeCoreMiniAxi",
+    shard_count = 4,
+    tags = tags,
+    targets = ["verilator"],
+    verilator_model = model,
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+) for name, model, tags in [
+    ("vme_test_ft_rspar", "//tests/cocotb:vme_core_mini_axi_ft_rspar_model", []),
+    ("vme_test_ft_rspar_inject", "//tests/cocotb:vme_core_mini_axi_ft_rspar_inject_model", []),
+    ("vme_test_ft_rspar_d8", "//tests/cocotb:vme_core_mini_axi_ft_rspar_d8_model", ["manual"]),
+    ("vme_test_ft_rspar_rvvft", "//tests/cocotb:vme_core_mini_axi_ft_rspar_rvvft_model", ["manual"]),
+]]
+
+coralflow_test(
+    name = "vme_test_ft_rspar_dispatch_interval",
+    size = "medium",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_mset_vtmmu_sequence_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    testcases = ["vme_mset_vtmmu_sequence_test"],
+    targets = ["verilator"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_rspar_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# Overlap, same-tile RAW gap, three in flight, shapes, fp flags: parity on
+# must not change a cycle of the fault-free schedule.
+coralflow_test(
+    name = "vme_ft_rspar_overlap",
+    size = "large",
+    srcs = ["vme_ft_overlap_bench.py"],
+    data = [
+        ":check_commit_uniqueness.py",
+        ":vme_ft_overlap_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    shard_count = 5,
+    targets = ["verilator"],
+    test_args = VME_FT_TRACE_ARGS,
+    testcases = [
+        "vme_ft_overlap_diff_tile_test",
+        "vme_ft_overlap_same_tile_test",
+        "vme_ft_overlap_triple_test",
+        "vme_ft_overlap_shapes_test",
+        "vme_ft_overlap_fp_test",
+    ],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_rspar_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# RS faults with parity on: each traps at L1 with the right tag. The
+# parity-off contrasts are vme_ft_inj_rs / vme_ft_inj_rs_mid above (SDC).
+VME_FT_RSPAR_CASES = [
+    ("rs_par", "vme_ft_inj_rs_par_test", [
+        "+VME_FT_INJ_SITE=rs",
+        "+VME_FT_INJ_N=1",
+        "+VME_FT_INJ_BIT=0",
+    ]),
+    ("rs_mid_par", "vme_ft_inj_rs_mid_par_test", [
+        "+VME_FT_INJ_SITE=rs_mid",
+        "+VME_FT_INJ_N=1",
+        "+VME_FT_INJ_BIT=0",
+    ]),
+    ("rs_tag_par", "vme_ft_inj_rs_tag_par_test", [
+        "+VME_FT_INJ_SITE=rs",
+        "+VME_FT_INJ_N=1",
+        "+VME_FT_INJ_FIELD=tag",
+        "+VME_FT_INJ_BIT=0",
+    ]),
+    ("rs_young_par", "vme_ft_inj_rs_young_par_test", [
+        "+VME_FT_INJ_SITE=rs",
+        "+VME_FT_INJ_N=2",
+        "+VME_FT_INJ_LANE=2",
+        "+VME_FT_INJ_FIELD=vs1",
+        "+VME_FT_INJ_BIT=5",
+    ]),
+]
+
+# The stage-1 recovery cases (all but the two RS contrasts) on the parity
+# build: same expectations, no RS trap.
+VME_FT_RSPAR_STAGE1_CASES = [
+    c
+    for c in VME_FT_INJ_CASES
+    if c[0] not in ("rs", "rs_mid")
+]
+
+[coralflow_test(
+    name = "vme_ft_rspar_inj_" + suffix,
+    size = "large",
+    srcs = ["vme_ft_overlap_bench.py"],
+    data = [
+        ":check_commit_uniqueness.py",
+        ":vme_ft_overlap_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    targets = ["verilator"],
+    test_args = VME_FT_TRACE_ARGS + args,
+    testcases = [testcase],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_rspar_inject_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+) for suffix, testcase, args in VME_FT_RSPAR_CASES + VME_FT_RSPAR_STAGE1_CASES]
+
+# RVV FT on as well: the RS trap and a retry trap reach trap_valid_o.
+[coralflow_test(
+    name = "vme_ft_rspar_inj_" + suffix + "_rvvft",
+    size = "large",
+    srcs = ["vme_ft_overlap_bench.py"],
+    data = [
+        ":check_commit_uniqueness.py",
+        ":vme_ft_overlap_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    targets = ["verilator"],
+    test_args = VME_FT_TRACE_ARGS + args,
+    testcases = [testcase],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_rspar_rvvft_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+) for suffix, testcase, args in VME_FT_RSPAR_CASES + [
+    c
+    for c in VME_FT_INJ_CASES
+    if c[0] in ("trap", "trap_fe")
+]]
+
+test_suite(
+    name = "vme_ft_rspar",
+    tests = [":vme_ft_rspar_overlap_verilator"] + [
+        ":vme_ft_rspar_inj_" + suffix + "_verilator"
+        for suffix, _, _ in VME_FT_RSPAR_CASES + VME_FT_RSPAR_STAGE1_CASES
+    ],
+)
+
+# Module level (05 M7): the real RS + zvt with RS parity on. Replay, misc
+# and decode-field reads, a bad entry next to the read, wrap with push
+# compaction, external flush and reuse, rob_tag / copy / parity-bit faults.
+verilator_cocotb_model(
+    name = "zvt_ft_unit_rspar_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_RSPAR_ON",
+        "-DVME_FT_INJECT_ON",
+        "-DTB_SUPPORT",
+    ],
+    hdl_toplevel = "zvt_ft_unit_wrapper",
+    trace = False,
+    verilog_sources = [
+        "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+        ":zvt_ft_unit_wrapper.sv",
+    ],
+    vlt_tpl = ":zvt_ft_unit.vlt",
+    deps = [],
+)
+
+[cocotb_test_suite(
+    name = "zvt_ft_rspar_unit" + suffix,
+    simulators = ["verilator"],
+    testcases = testcase,
+    testcases_vname = "",
+    tests_kwargs = {
+        "hdl_toplevel": "zvt_ft_unit_wrapper",
+        "waves": False,
+        "seed": "42",
+        "test_module": ["zvt_ft_rspar_unit_test.py"],
+        "test_args": ["+VME_FT_TRACE=zvt_ft_unit_trace.log"] + args,
+        "data": [":check_commit_uniqueness.py"],
+        "deps": [
+            "@bazel_tools//tools/python/runfiles",
+        ],
+        "size": "medium",
+    },
+    verilator_model = ":zvt_ft_unit_rspar_model",
+) for suffix, testcase, args in [
+    ("", [
+        "rspar_unit_no_false_alarm_test",
+        "rspar_unit_misc_read_test",
+        "rspar_unit_decode_fields_test",
+        "rspar_unit_adjacent_lanes_test",
+        "rspar_unit_wrap_sparse_test",
+        "rspar_unit_flush_reuse_test",
+        "rspar_unit_tag_test",
+    ], []),
+    # A's last compare fails (attempt 0 only), so A is replayed
+    ("_replay", ["rspar_unit_replay_read_test"], [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_BLK=3",
+        "+VME_FT_INJ_GRP=3",
+    ]),
+]]

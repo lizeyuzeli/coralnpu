@@ -16,7 +16,32 @@
 // DEPTH need not be a power of two; pointers wrap modulo DEPTH. That is why
 // this is a new module and the shared multi_fifo is left untouched.
 //
-// Stage 2 parity (VME_FT_RSPAR_ON) is added by widening T at the instance.
+// Payload parity (VME_FT_RSPAR_ON, 04 §4.2 part 2, 05 M7):
+//   - Every accepted uop gets one even-parity bit per 32 bits of T (the last
+//     group takes the remaining bits), generated here from datain as it is
+//     written, and stored with the entry, so it follows the entry through
+//     push compaction, pointer wrap, the issue offset and every replay.
+//   - Every cycle the lanes the consumer would read are checked: lane 0
+//     always (it is the next entry to be read, whatever it decodes to), and
+//     lanes 1..N-1 too when the consumer says lane 0's instruction reads all
+//     N lanes (wide, from the consumer's own decode of lane 0; only trusted
+//     when lane 0 itself is intact, otherwise lane 0 already fails). Visible
+//     entries the next read does not use (younger instructions next to a
+//     one-lane misc op) are not checked yet; they are when their turn comes.
+//   - A failure raises par_blk: the consumer must not take anything from the
+//     view this cycle (issue_go is issue_vld with par_blk applied), so the
+//     corrupted payload is never accepted. Older PE instructions are already
+//     fully issued and keep checking, committing and retiring.
+//   - par_trap = par_blk while the failing entry is the oldest in the RS
+//     (off == 0): nothing issued and unchecked is older, so it may trap now.
+//     A younger one waits until the older ones pass, or until a rollback
+//     takes the view back to them.
+//   - par_tag is the rob_tag of the entry at the view head, from a separate
+//     copy (datain_tag) written at push. Parity only detects, so a flip in
+//     the payload's rob_tag field could not be undone; under a single fault
+//     the copy is intact whenever the payload fails. The copy itself is not
+//     checked: when it is the one flipped, the payload is intact, nothing
+//     traps, and the copy is never used.
 
 `ifdef VME_FT_ON
 
@@ -24,7 +49,8 @@ module zvt_ft_rs #(
   parameter type T = logic [7:0],
   parameter M      = 3,     // push slots per cycle
   parameter N      = 4,     // issue view width (ZVT_LMUL)
-  parameter DEPTH  = 12
+  parameter DEPTH  = 12,
+  parameter TW     = 4      // rob_tag width (copy kept with VME_FT_RSPAR_ON)
 ) (
   input  logic          clk,
   input  logic          rst_n,
@@ -42,13 +68,35 @@ module zvt_ft_rs #(
   input  logic          misc_pop,
   input  logic          rollback,
   input  logic          clear
+`ifdef VME_FT_RSPAR_ON
+  ,
+  input  logic [M-1:0][TW-1:0] datain_tag,  // rob_tag of each push slot
+  input  logic                 wide,        // lane 0's instruction reads all N lanes
+  output logic [N-1:0]         issue_go,    // issue_vld, all 0 while par_blk
+  output logic [N-1:0]         par_err,     // visible lanes failing parity
+  output logic                 par_blk,     // the next read would use a failing lane
+  output logic                 par_trap,    // par_blk on the oldest entry: trap now
+  output logic [TW-1:0]        par_tag      // rob_tag of the entry at the view head
+`endif
 `ifdef VME_FT_INJECT_ON
   ,
-  // Simulation fault injection (04 §4.3 site rs_mid): XOR inj_mask into the
-  // stored entry at view index 0. The entry stays corrupted, so the replay
-  // reads the same bad payload (the SDC the stage-2 parity is meant to catch).
-  input  logic          inj_flip,
-  input  T              inj_mask
+  // Simulation fault injection, applied to what is stored, never to what
+  // the parity is generated from (so a flip is a storage fault):
+  //   inj_push[k]  the entry written from push slot k stores datain ^ inj_mask
+  //                (04 §4.3 site rs: the payload goes bad right after it is
+  //                written, before the first issue)
+  //   inj_flip     XOR inj_mask (payload), inj_pmask (parity bits, RSPAR) and
+  //                inj_tmask (rob_tag copy, RSPAR) into the stored entry at
+  //                view lane inj_lane, or at rptr + inj_lane when inj_head
+  //                (site rs_mid: lane 0 right after g0p0). The entry stays
+  //                corrupted, so a replay reads the same bad payload.
+  input  logic [M-1:0]         inj_push,
+  input  logic                 inj_flip,
+  input  logic                 inj_head,
+  input  logic [$clog2(DEPTH)-1:0] inj_lane,
+  input  T                     inj_mask,
+  input  logic [($bits(T)+31)/32-1:0] inj_pmask,
+  input  logic [TW-1:0]        inj_tmask
 `endif
 );
 
@@ -58,6 +106,9 @@ module zvt_ft_rs #(
 
   localparam PTR_W = $clog2(DEPTH);
   localparam CNT_W = $clog2(DEPTH + 1);
+
+  localparam W     = $bits(T);
+  localparam NPAR  = (W + 31) / 32;
 
   T                 mem [DEPTH];
   logic [PTR_W-1:0] wptr, rptr;
@@ -72,11 +123,15 @@ module zvt_ft_rs #(
   // --- push compaction ---------------------------------------------
   logic [M-1:0] push_seq;
   T     [M-1:0] datain_seq;
+  logic [M-1:0][TW-1:0] tag_seq;
+  logic [M-1:0] inj_seq;
   int           push_count;
 
   always_comb begin
     push_seq   = '0;
     datain_seq = '0;
+    tag_seq    = '0;
+    inj_seq    = '0;
     pushRdy    = '0;
     push_count = 0;
     for (int k = 0; k < M; k++) begin
@@ -85,10 +140,44 @@ module zvt_ft_rs #(
       if (push[k]) begin
         push_seq[push_count]   = 1'b1;
         datain_seq[push_count] = datain[k];
+      `ifdef VME_FT_RSPAR_ON
+        tag_seq[push_count]    = datain_tag[k];
+      `endif
+      `ifdef VME_FT_INJECT_ON
+        inj_seq[push_count]    = inj_push[k];
+      `endif
         push_count++;
       end
     end
   end
+
+  // --- payload parity (VME_FT_RSPAR_ON) ----------------------------------
+  // even parity per 32-bit group of T, the last group covers the tail
+  function automatic logic [NPAR-1:0] gen_par(T d);
+    logic [W-1:0]    b;
+    logic [NPAR-1:0] p;
+    b = W'(d);
+    p = '0;
+    for (int i = 0; i < W; i++) p[i / 32] ^= b[i];
+    return p;
+  endfunction
+
+`ifdef VME_FT_RSPAR_ON
+  logic [NPAR-1:0]  par_mem [DEPTH];
+  logic [TW-1:0]    tag_mem [DEPTH];
+  logic [N-1:0][NPAR-1:0] par_syn;   // per lane: groups that fail
+
+  always_comb begin
+    for (int i = 0; i < N; i++) begin
+      par_syn[i] = gen_par(issue_data[i]) ^ par_mem[wrap(int'(rptr) + int'(off) + i)];
+      par_err[i] = issue_vld[i] && (|par_syn[i]);
+    end
+    par_blk  = par_err[0] || (wide && (|par_err[N-1:1]));
+    par_trap = par_blk && (off == '0);
+    par_tag  = tag_mem[wrap(int'(rptr) + int'(off))];
+    issue_go = issue_vld & {N{!par_blk}};
+  end
+`endif
 
   always_comb begin
     almost_full[0] = (int'(entry_count) == DEPTH);
@@ -105,6 +194,10 @@ module zvt_ft_rs #(
   end
 
   // --- state update --------------------------------------------------
+`ifdef VME_FT_INJECT_ON
+  logic [PTR_W-1:0] inj_idx;
+  assign inj_idx = wrap(int'(rptr) + (inj_head ? 0 : int'(off)) + int'(inj_lane));
+`endif
   int pop_count;
   int off_next;
 
@@ -119,6 +212,10 @@ module zvt_ft_rs #(
       off         <= '0;
       entry_count <= '0;
       for (int j = 0; j < DEPTH; j++) mem[j] <= '0;
+    `ifdef VME_FT_RSPAR_ON
+      for (int j = 0; j < DEPTH; j++) par_mem[j] <= '0;   // parity of all-zero
+      for (int j = 0; j < DEPTH; j++) tag_mem[j] <= '0;
+    `endif
     end else if (clear) begin
       wptr        <= '0;
       rptr        <= '0;
@@ -126,10 +223,26 @@ module zvt_ft_rs #(
       entry_count <= '0;
     end else begin
       for (int j = 0; j < M; j++)
-        if (push_seq[j]) mem[wrap(int'(wptr) + j)] <= datain_seq[j];
+        if (push_seq[j]) begin
+        `ifdef VME_FT_INJECT_ON
+          mem[wrap(int'(wptr) + j)] <= datain_seq[j] ^ (inj_seq[j] ? inj_mask : T'('0));
+        `else
+          mem[wrap(int'(wptr) + j)] <= datain_seq[j];
+        `endif
+        `ifdef VME_FT_RSPAR_ON
+          // from datain, the value the dispatcher handed over
+          par_mem[wrap(int'(wptr) + j)] <= gen_par(datain_seq[j]);
+          tag_mem[wrap(int'(wptr) + j)] <= tag_seq[j];
+        `endif
+        end
 `ifdef VME_FT_INJECT_ON
-      if (inj_flip && (entry_count > off))
-        mem[wrap(int'(rptr) + int'(off))] <= mem[wrap(int'(rptr) + int'(off))] ^ inj_mask;
+      if (inj_flip && (int'(entry_count) > (inj_head ? 0 : int'(off)) + int'(inj_lane))) begin
+        mem[inj_idx] <= mem[inj_idx] ^ inj_mask;
+      `ifdef VME_FT_RSPAR_ON
+        par_mem[inj_idx] <= par_mem[inj_idx] ^ inj_pmask;
+        tag_mem[inj_idx] <= tag_mem[inj_idx] ^ inj_tmask;
+      `endif
+      end
 `endif
       wptr        <= wrap(int'(wptr) + push_count);
       rptr        <= wrap(int'(rptr) + pop_count);
@@ -157,8 +270,30 @@ module zvt_ft_rs #(
         $error("zvt_ft_rs: push on a slot that is not ready");
       if (rollback && (iss || rel || misc_pop))
         $error("zvt_ft_rs: rollback together with iss/rel/misc_pop");
+    `ifdef VME_FT_RSPAR_ON
+      // nothing is taken from a view that fails parity
+      if (par_blk && (iss || misc_pop))
+        $error("zvt_ft_rs: entry taken while its parity fails");
+    `endif
     end
   end
+`ifdef VME_FT_RSPAR_ON
+  // compiled configuration, on stdout and in +VME_FT_TRACE=<file>
+  initial begin
+    string path, line;
+    int    fd;
+    line = $sformatf("[VME_FT_CFG] 0 rspar=1 payload_bits=%0d parity_groups=%0d tag_copy_bits=%0d depth=%0d",
+                     W, NPAR, TW, DEPTH);
+    $display("%s", line);
+    if ($value$plusargs("VME_FT_TRACE=%s", path)) begin
+      fd = $fopen(path, "a");
+      if (fd != 0) begin
+        $fdisplay(fd, "%s", line);
+        $fclose(fd);
+      end
+    end
+  end
+`endif
 `endif
 
 endmodule

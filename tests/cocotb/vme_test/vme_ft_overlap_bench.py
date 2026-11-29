@@ -219,7 +219,8 @@ def _check_trace(case, tr, n_insn=None, retire=True):
 
 
 def _log_key_events(case, tr, kinds=("ISSUE", "MISMATCH", "PASS", "DRAIN", "ROLLBACK",
-                                     "TRAP", "L1_TRAP", "INJECT", "HANDSHAKE", "FLUSH")):
+                                     "TRAP", "L1_TRAP", "INJECT", "HANDSHAKE", "FLUSH",
+                                     "RSPAR")):
     keep = [raw for _, k, _, raw in tr.events if any(k.endswith(x) for x in kinds)
             and not ("HANDSHAKE" in k and "isPe=0" in raw)]
     info("[%s] key events:\n  %s", case.name, "\n  ".join(keep))
@@ -656,6 +657,194 @@ async def vme_ft_inj_trap_fe_test(fixture):
     info("[inj_trap_fe] frontend L1 trap rob_tag=%s at %d; insn0 VME_FT_TRAP at %d; "
          "VME L1 trap rob_tag=%s at %d; flush at %d", fe[0][1]["rob_tag"], fe[0][0],
          tr.traps[0][0], vme[0][1]["rob_tag"], vme[0][0], tr.flushes[0][0])
+
+
+# ---------------------------------------------------------------------------
+# RS payload parity (VME_FT_RSPAR_ON, 05 M7): the same RS faults as the
+# inj_rs / inj_rs_mid contrasts above, now caught when the corrupted entry is
+# about to be read. Expected tags come from the inject lines, which log the
+# uop as the dispatcher handed it over (before the flip).
+# ---------------------------------------------------------------------------
+
+def _rspar_cfg():
+    with open(TRACE) as fh:
+        for line in fh:
+            if line.startswith("[VME_FT_CFG]") and "rspar=1" in line:
+                return line.strip()
+    raise AssertionError("no rspar=1 [VME_FT_CFG] line: not a VME_FT_RSPAR_ON build")
+
+
+def _spec_count_only(tr, n_issued):
+    """The only trace error allowed: SPEC entries the trap kept from issuing."""
+    other = [e for e in tr.errors if f"{n_issued} PE instructions issued" not in e]
+    assert not other, "trace violations:\n  " + "\n  ".join(other[:20])
+
+
+def _rspar_trap_checks(case, tr, exp_tag):
+    """One RS parity trap at L1 with exp_tag, and its flush; returns trap cyc."""
+    assert len(tr.traps) == 1, f"{len(tr.traps)} VME_FT_TRAP lines"
+    trap_t, trap, _ = tr.traps[0]
+    assert trap["cause"] == "rspar", trap
+    assert int(trap["tag"]) == exp_tag, f"trap tag {trap['tag']} != {exp_tag}"
+    req = [(t, f) for t, f, _ in tr.rspar if f["trap_req"] == "1"]
+    assert req, "no trap request from the RS"
+    assert int(trap["cyc"]) == int(req[0][1]["cyc"]) + 1, (trap, req[0])
+    assert len(tr.l1_traps) == 1, f"{len(tr.l1_traps)} L1 traps"
+    l1_t, l1, l1_raw = tr.l1_traps[0]
+    assert int(l1["rob_tag"]) == exp_tag, f"L1 rob_tag {l1['rob_tag']} != {exp_tag}"
+    assert l1["source"] == "vme_ft" and int(l1["opcode"]) == 1 and l1["bits"] == "0x1ffffff"
+    assert tr.flushes and tr.flushes[0][0] > l1_t, "no trap flush after the L1 trap"
+    info("[%s] L1: %s", case.name, l1_raw)
+    return int(trap["cyc"])
+
+
+def _no_trace_of(tr, tag, what):
+    """No PE instruction with this tag compared, committed, passed or retired.
+
+    (Tags are reused, so misc retires with the same tag are not counted.)
+    """
+    for t, kind, f, raw in tr.events:
+        k = kind.replace("VME_FT_", "").replace("VME_RT_", "")
+        if k in ("COMMIT", "MISMATCH", "PASS") and int(f["tag"]) == tag:
+            raise AssertionError(f"{what}: {raw}")
+        if k == "HANDSHAKE" and int(f["rob_tag"]) == tag and f.get("isPe") == "1":
+            raise AssertionError(f"{what} retired: {raw}")
+
+
+@coralflow_test
+async def vme_ft_inj_rs_par_test(fixture):
+    """RS payload flipped right after it is stored, before the first issue.
+
+    Same fault as vme_ft_inj_rs_test (insn0 lane 0, vs2 bit 0, seed 96), with
+    RS parity: the parity was generated from the uop as pushed, so the stored
+    entry fails it. insn0 is the oldest RS entry, so its first read (g0p0,
+    attempt 0) is blocked and the trap is raised at once with the tag the
+    dispatcher gave it. Nothing of insn0 is ever accepted: no issue, no
+    compare, no tile write, no retire; insn1 behind it is not issued either.
+    +VME_FT_INJ_SITE=rs +VME_FT_INJ_N=1 +VME_FT_INJ_BIT=0
+    """
+    case = Case("inj_rs_par", "ov_pair_diff", 16, 16, 4, seed=96)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          until="[VME_FT_FLUSH]")
+    info("[%s] %s", case.name, _rspar_cfg())
+    _log_key_events(case, tr)
+    _spec_count_only(tr, 0)
+    assert len(tr.injects) == 1, f"{len(tr.injects)} injections"
+    inj = tr.injects[0][1]
+    assert inj["site"] == "rs" and int(inj["lane"]) == 0
+    tag = int(inj["tag"])
+    assert not tr.insns and not tr.flushed_insns, "a PE instruction issued"
+    assert not tr.drains and not tr.rollbacks and not tr.mismatches
+    first = tr.rspar[0][1]
+    assert int(first["lanes"], 2) & 1 and first["read"] == "g0p0" and first["att"] == "0", first
+    assert int(first["lane0_tag"]) == tag and int(first["tag_copy"]) == tag
+    _rspar_trap_checks(case, tr, tag)
+    _no_trace_of(tr, tag, "the corrupted instruction")
+    info("[%s] stored-payload flip of tag %d caught at its first read (g0p0, att 0): "
+         "%s", case.name, tag, tr.rspar[0][2])
+
+
+@coralflow_test
+async def vme_ft_inj_rs_mid_par_test(fixture):
+    """RS entry flipped at the edge that accepts g0p0, caught at g0p1.
+
+    Same fault as vme_ft_inj_rs_mid_test (seed 97). g0p0 of insn0 read the
+    good entry and was accepted (ISSUE, cycle X); the flip lands at the end
+    of cycle X, so the next read of that entry is g0p1 in cycle X+1. With
+    parity that read is blocked: g0p1 never enters the array, so there is no
+    compare, no mismatch, no rollback and no replay of the bad entry. The
+    trap follows in X+2 with insn0's tag; the lone g0p0 never commits.
+    +VME_FT_INJ_SITE=rs_mid +VME_FT_INJ_N=1 +VME_FT_INJ_BIT=0
+    """
+    case = Case("inj_rs_mid_par", "ov_pair_diff", 16, 16, 4, seed=97)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          until="[VME_FT_FLUSH]")
+    info("[%s] %s", case.name, _rspar_cfg())
+    _log_key_events(case, tr)
+    _spec_count_only(tr, 1)
+    assert len(tr.injects) == 1, f"{len(tr.injects)} injections"
+    inj = tr.injects[0][1]
+    assert inj["site"] == "rs_mid"
+    tag = int(inj["tag"])
+    assert not tr.insns and len(tr.flushed_insns) == 1
+    i0 = tr.flushed_insns[0]
+    assert i0.tag == tag and [a for _, _, a in i0.issues] == [0], i0.issues
+    x = i0.first_issue_cyc
+    assert int(inj["cyc"]) == x, f"inject at cyc {inj['cyc']}, g0p0 accepted at {x}"
+    first = tr.rspar[0][1]
+    assert int(first["cyc"]) == x + 1, f"first blocked read at {first['cyc']}, expected {x + 1}"
+    assert first["read"] == "g0p1" and first["att"] == "0" and int(first["lanes"], 2) & 1, first
+    assert first["trap_req"] == "1" and int(first["off"]) == 0
+    trap_cyc = _rspar_trap_checks(case, tr, tag)
+    assert trap_cyc == x + 2
+    assert not tr.drains and not tr.rollbacks and not tr.mismatches, "g0p1 reached the compare"
+    _no_trace_of(tr, tag, "the corrupted instruction")
+    info("[%s] g0p0 accepted cyc=%d (tag %d), entry flipped at that edge, g0p1 read "
+         "blocked cyc=%d, trap cyc=%d", case.name, x, tag, x + 1, trap_cyc)
+
+
+@coralflow_test
+async def vme_ft_inj_rs_tag_par_test(fixture):
+    """The flip hits the rob_tag field of insn0's first uop.
+
+    The payload now names another instruction (tag ^ 1); parity fails on
+    that group, and the trap carries the RS's copy of the tag, which is the
+    one the dispatcher gave: the trap is attributed to insn0.
+    +VME_FT_INJ_SITE=rs +VME_FT_INJ_N=1 +VME_FT_INJ_FIELD=tag +VME_FT_INJ_BIT=0
+    """
+    case = Case("inj_rs_tag_par", "ov_pair_diff", 16, 16, 4, seed=98)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          until="[VME_FT_FLUSH]")
+    _log_key_events(case, tr)
+    _spec_count_only(tr, 0)
+    inj = tr.injects[0][1]
+    assert inj["field"] == "tag" and int(inj["bit"]) == 0
+    tag = int(inj["tag"])
+    first = tr.rspar[0][1]
+    assert int(first["lane0_tag"]) == tag ^ 1, f"payload tag {first['lane0_tag']}, expected {tag ^ 1}"
+    assert int(first["tag_copy"]) == tag
+    assert not tr.insns and not tr.flushed_insns
+    _rspar_trap_checks(case, tr, tag)
+    _no_trace_of(tr, tag, "the corrupted instruction")
+    _no_trace_of(tr, tag ^ 1, "the tag the payload names")
+    info("[%s] payload rob_tag %d, trap and L1 carry %d", case.name, tag ^ 1, tag)
+
+
+@coralflow_test
+async def vme_ft_inj_rs_young_par_test(fixture):
+    """A younger instruction's stored entry is bad while an older one runs.
+
+    insn1's uop 2 (vs1 bit 5) is stored corrupted. insn0 issues normally;
+    when insn1 comes into the view (off=4) its read is blocked, but insn0 is
+    still unchecked, so no trap yet. insn0 compares, commits its whole tile
+    once, passes and retires; only then (off=0) the trap is raised with
+    insn1's tag. insn1 never issues.
+    +VME_FT_INJ_SITE=rs +VME_FT_INJ_N=2 +VME_FT_INJ_LANE=2 +VME_FT_INJ_FIELD=vs1 +VME_FT_INJ_BIT=5
+    """
+    case = Case("inj_rs_young_par", "ov_pair_diff", 16, 16, 4, seed=99)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          until="[VME_FT_FLUSH]")
+    _log_key_events(case, tr)
+    _spec_count_only(tr, 1)
+    inj = tr.injects[0][1]
+    t1 = int(inj["tag"])
+    assert len(tr.insns) == 1, tr.insns
+    i0 = tr.insns[0]
+    assert i0.tag != t1 and i0.att == 0 and i0.pass_cyc is not None
+    assert i0.retired == 1, f"insn0 retired {i0.retired} times"
+    assert len(i0.committed) == 256
+    first = tr.rspar[0][1]
+    assert int(first["off"]) == 4 and first["trap_req"] == "0" and first["wide"] == "1", first
+    assert int(first["lanes"], 2) == 0b0100, first
+    assert int(first["cyc"]) < i0.pass_cyc, "insn1 was not blocked while insn0 was in flight"
+    req = [f for _, f, _ in tr.rspar if f["trap_req"] == "1"]
+    assert int(req[0]["cyc"]) > i0.pass_cyc, "trap requested before insn0 passed"
+    _rspar_trap_checks(case, tr, t1)
+    _no_trace_of(tr, t1, "the corrupted younger instruction")
+    assert i0.retire_time < tr.flushes[0][0], "insn0 retire came after the flush"
+    info("[%s] insn1 (tag %d) blocked from cyc %s with insn0 (tag %d) in flight; insn0 "
+         "pass cyc=%d, retired; trap request cyc=%s", case.name, t1, first["cyc"],
+         i0.tag, i0.pass_cyc, req[0]["cyc"])
 
 
 if __name__ == "__main__":

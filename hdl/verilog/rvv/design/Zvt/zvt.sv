@@ -31,6 +31,13 @@ module zvt (
   ftRollback,
   vmeFtTrap,
   vmeFtTrapTag,
+`ifdef VME_FT_RSPAR_ON
+  ftRsWide,
+  ftRsParErr,
+  ftRsParBlk,
+  ftRsParTrap,
+  ftRsParTag,
+`endif
 `ifdef VME_FT_INJECT_ON
   ftG0Strobe,
 `endif
@@ -74,6 +81,19 @@ module zvt (
   // retries exhausted: one-cycle pulse with the failing instruction's rob_tag
   output logic                      vmeFtTrap;
   output logic [`ROB_TAG_WIDTH-1:0] vmeFtTrapTag;
+`ifdef VME_FT_RSPAR_ON
+  // RS payload parity (zvt_ft_rs, 04 §4.2 part 2). uopVld already has the
+  // block applied (the RS's issue_go); the rest is for the trap and logs.
+  //   ftRsWide    lane 0's instruction reads all lanes: the PE decode below,
+  //               the same as zvt_ctrl's isPe, on the data alone (not on
+  //               uopVld, which the RS derives from this)
+  //   ftRsParTrap the failing entry is the oldest: trap with ftRsParTag
+  output logic                      ftRsWide;
+  input  logic [`ZVT_LMUL-1:0]      ftRsParErr;
+  input  logic                      ftRsParBlk;
+  input  logic                      ftRsParTrap;
+  input  logic [`ROB_TAG_WIDTH-1:0] ftRsParTag;
+`endif
 `ifdef VME_FT_INJECT_ON
   output logic                      ftG0Strobe;   // g0p0 accepted (RS injection)
 `endif
@@ -722,9 +742,17 @@ module zvt (
     .head_slot_o    (ft_head_slot),
     .busy_o         (ft_unit_busy),
     .ft_mismatch_o  (ft_mismatch),
+  `ifdef VME_FT_RSPAR_ON
+    .rs_par_trap_i  (ftRsParTrap),
+    .rs_par_tag_i   (ftRsParTag),
+  `endif
     .ft_trap_o      (vmeFtTrap),
     .ft_trap_tag_o  (vmeFtTrapTag)
   );
+
+`ifdef VME_FT_RSPAR_ON
+  assign ftRsWide = !uop[0].is_lsu && (uop[0].uop_funct3 == OPIVV || uop[0].uop_funct3 == OPFVV);
+`endif
 
   assign ftRel      = ft_pass;
   assign ftRollback = ft_rollback;
@@ -822,6 +850,18 @@ module zvt (
   endfunction
   always_ff @(posedge clk or negedge rst_n)
     if (!rst_n) rt_cyc <= 0; else rt_cyc <= rt_cyc + 1;
+`ifdef VME_FT_RSPAR_ON
+  logic                 rspar_blk_q;
+  logic [`ZVT_LMUL-1:0] rspar_err_q;
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) begin
+      rspar_blk_q <= 1'b0;
+      rspar_err_q <= '0;
+    end else begin
+      rspar_blk_q <= ftRsParBlk && !flush;
+      rspar_err_q <= ftRsParErr;
+    end
+`endif
   always_ff @(posedge clk) begin
     if (rst_n && !flush) begin
       if (rtCmdVld && rtCmdRdy)
@@ -844,6 +884,26 @@ module zvt (
                         vmeRtCmd.rob_tag, vmeRtCmd.isPe, vmeRtCmd.isStore));
       if (ftIssDone && ft_stop)
         $error("zvt: PE issue while zvt_ft has stopped issue");
+    `ifdef VME_FT_RSPAR_ON
+      // One line when a parity failure starts (or changes) blocking the view,
+      // and one each cycle it asks for the trap until zvt_ft has trapped.
+      // read= is the read it stops: for a wide (PE) lane 0 the array's next
+      // group/copy and attempt
+      // (att=0 and g0p0 is the first issue), else the misc read of lane 0.
+      if ((ftRsParBlk && !(rspar_blk_q && (ftRsParErr == rspar_err_q))) ||
+          (ftRsParTrap && (u_zvt_ft.state != 2'd3)))
+        rt_tr($sformatf("[VME_FT_RSPAR] %0t cyc=%0d lanes=%b wide=%0d off=%0d read=%s att=%0d lane0_tag=%0d tag_copy=%0d trap_req=%0d ft_state=%0d",
+                        $time, u_zvt_ft.cyc, ftRsParErr, ftRsWide, 4*int'(ftInflight),
+                        ftRsWide ? $sformatf("g%0dp%0d", zvtPeArray.cnt, zvtPeArray.pass) : "misc",
+                        // g0p0 starts an attempt (the next one if the slot issued before);
+                        // any other read belongs to the attempt in progress
+                        ((zvtPeArray.cnt == 0) && !zvtPeArray.pass)
+                          ? (u_zvt_ft.s_known[zvtPeArray.ftSlotCnt] ? int'(u_zvt_ft.s_att[zvtPeArray.ftSlotCnt]) + 1 : 0)
+                          : int'(u_zvt_ft.s_att[zvtPeArray.ftSlotCnt]),
+                        uop[0].rob_tag, ftRsParTag, ftRsParTrap, u_zvt_ft.state));
+      if (ftRsParBlk && (|uopVld))
+        $error("zvt: RS view presented while its parity fails");
+    `endif
       if (ftInflight > 3'd4)
         $error("zvt: more than 4 PE instructions in flight");
     end

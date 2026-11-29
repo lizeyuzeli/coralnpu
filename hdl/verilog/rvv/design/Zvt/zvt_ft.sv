@@ -100,6 +100,13 @@ module zvt_ft #(
   output logic [1:0]  head_slot_o,    // slot the array restarts from
   output logic        busy_o,         // unchecked PE work or a pending write
   output logic        ft_mismatch_o,  // a check failed this cycle
+`ifdef VME_FT_RSPAR_ON
+  // RS payload parity failed on the oldest RS entry (zvt_ft_rs par_trap):
+  // trap with its rob_tag (the RS's copy), whatever this unit is doing.
+  // Nothing older is unchecked, so this is the only trap that can be due.
+  input  logic                      rs_par_trap_i,
+  input  logic [`ROB_TAG_WIDTH-1:0] rs_par_tag_i,
+`endif
   output logic                      ft_trap_o,      // one-cycle pulse
   output logic [`ROB_TAG_WIDTH-1:0] ft_trap_tag_o
 );
@@ -476,6 +483,13 @@ module zvt_ft #(
     end else begin
       rollback_o <= 1'b0;
       ft_trap_o  <= 1'b0;
+    `ifdef VME_FT_RSPAR_ON
+      if (rs_par_trap_i && (state != FT_TRAP)) begin
+        state         <= FT_TRAP;
+        ft_trap_o     <= 1'b1;
+        ft_trap_tag_o <= rs_par_tag_i;
+      end else
+    `endif
       case (state)
         FT_IDLE: begin
           if (pass_now) retry_cnt <= '0;   // the new head starts its own count
@@ -664,6 +678,15 @@ module zvt_ft #(
   endfunction
   always_ff @(posedge clk or negedge rst_n)
     if (!rst_n) cyc <= 0; else cyc <= cyc + 1;
+  // which source the trap pulse of this cycle came from
+  logic trap_rspar_q;
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) trap_rspar_q <= 1'b0;
+  `ifdef VME_FT_RSPAR_ON
+    else trap_rspar_q <= !flush && rs_par_trap_i && (state != FT_TRAP);
+  `else
+    else trap_rspar_q <= 1'b0;
+  `endif
 
   always_ff @(posedge clk) begin
     if (rst_n && flush && (busy_o || pass_cnt != 0))
@@ -698,7 +721,8 @@ module zvt_ft #(
         tr($sformatf("[VME_FT_ROLLBACK] %0t cyc=%0d head_tag=%0d head_slot=%0d retry=%0d squashed_slots=%b",
                      $time, cyc, s_tag[h], h, retry_cnt, s_act & ~(NS'(1) << h)));
       if (ft_trap_o)
-        tr($sformatf("[VME_FT_TRAP] %0t cyc=%0d tag=%0d retry=%0d", $time, cyc, ft_trap_tag_o, retry_cnt));
+        tr($sformatf("[VME_FT_TRAP] %0t cyc=%0d tag=%0d retry=%0d cause=%s", $time, cyc, ft_trap_tag_o, retry_cnt,
+                     trap_rspar_q ? "rspar" : "retry"));
       // the actual checked write into zvt_mt, attributed to its instruction
       if (commit_vld)
         for (int b = 0; b < NB; b++)

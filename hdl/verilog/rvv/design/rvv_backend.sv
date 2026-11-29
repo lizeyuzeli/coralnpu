@@ -860,40 +860,75 @@ module rvv_backend
 
     assign zvt_rs_pe_pop = &pop_zvt2rs;
 
+  `ifdef VME_FT_RSPAR_ON
+    // RS payload parity (04 §4.2 part 2): zvt says whether lane 0 reads all
+    // lanes, takes the view only through issue_go, and turns par_trap into
+    // the VME FT trap with par_tag.
+    logic [`ZVT_LMUL-1:0]          uop_go_rs2zvt;
+    logic [`ZVT_LMUL-1:0]          zvt_rs_par_err;
+    logic                          zvt_rs_wide, zvt_rs_par_blk, zvt_rs_par_trap;
+    logic [`ROB_TAG_WIDTH-1:0]     zvt_rs_par_tag;
+    logic [`NUM_DP_UOP-1:0][`ROB_TAG_WIDTH-1:0] rs_tag_dp2zvt;
+    for (genvar k = 0; k < `NUM_DP_UOP; k++) begin : g_rs_tag
+      assign rs_tag_dp2zvt[k] = rs_dp2zvt[k].rob_tag;
+    end
+  `endif
+
   `ifdef VME_FT_INJECT_ON
-    // Fault injection into the RS payload (04 §4.3 site rs, a contrast case):
-    //   +VME_FT_INJ_SITE=rs      flip vs2_data bit INJ_BIT of the n-th PE
-    //                            uop pushed with first_uop_valid (before issue:
-    //                            both copies agree on the bad operand)
-    //   +VME_FT_INJ_SITE=rs_mid  flip the same bit in the stored entry right
-    //                            after the n-th g0p0: g0p1 differs, the replay
-    //                            reads the bad entry for both copies
-    //   +VME_FT_INJ_N=<n> +VME_FT_INJ_BIT=<i>
+    // Fault injection into the stored RS payload. Applied inside zvt_ft_rs to
+    // what is stored, after the parity (RSPAR) was generated from the uop
+    // the dispatcher handed over:
+    //   +VME_FT_INJ_SITE=rs      the uop with uop_index INJ_LANE of the n-th
+    //                            PE instruction is stored corrupted (before
+    //                            its first issue: both copies agree)
+    //   +VME_FT_INJ_SITE=rs_mid  flip view lane INJ_LANE of the stored entry
+    //                            at the edge that accepts the n-th g0p0, so
+    //                            g0p1 is the first read of the bad entry (the
+    //                            replay reads it for both copies)
+    //   +VME_FT_INJ_N=<n> +VME_FT_INJ_BIT=<i> +VME_FT_INJ_LANE=<l> (default 0)
+    //   +VME_FT_INJ_FIELD=vs2|vs1|tag|funct3|first|last|islsu (default vs2):
+    //                            bit INJ_BIT of that field
     logic                      zvt_ft_g0;
-    ZVT_RS_t [`NUM_DP_UOP-1:0] rs_dp2zvt_inj;
+    logic [`NUM_DP_UOP-1:0]    rs_inj_push;
     logic                      rs_inj_on, rs_mid_on, rs_mid_fire;
-    int unsigned               rs_inj_n, rs_inj_bit, rs_push_cnt, rs_g0_cnt;
+    int unsigned               rs_inj_n, rs_inj_bit, rs_inj_lane, rs_push_cnt, rs_g0_cnt;
+    string                     rs_inj_field;
     ZVT_RS_t                   rs_inj_mask;
+    function automatic logic rs_is_pe(ZVT_RS_t u);
+      return !u.is_lsu && (u.uop_funct3 == OPIVV || u.uop_funct3 == OPFVV);
+    endfunction
     initial begin
       string site;
       if (!$value$plusargs("VME_FT_INJ_SITE=%s", site)) site = "";
       rs_inj_on = (site == "rs");
       rs_mid_on = (site == "rs_mid");
-      if (!$value$plusargs("VME_FT_INJ_N=%d", rs_inj_n))     rs_inj_n   = 0;
-      if (!$value$plusargs("VME_FT_INJ_BIT=%d", rs_inj_bit)) rs_inj_bit = 0;
+      if (!$value$plusargs("VME_FT_INJ_N=%d", rs_inj_n))       rs_inj_n     = 0;
+      if (!$value$plusargs("VME_FT_INJ_BIT=%d", rs_inj_bit))   rs_inj_bit   = 0;
+      if (!$value$plusargs("VME_FT_INJ_LANE=%d", rs_inj_lane)) rs_inj_lane  = 0;
+      if (!$value$plusargs("VME_FT_INJ_FIELD=%s", rs_inj_field)) rs_inj_field = "vs2";
+      rs_inj_mask = '0;
+      case (rs_inj_field)
+        "vs1":    rs_inj_mask.vs1_data[rs_inj_bit % `VLEN] = 1'b1;
+        "tag":    rs_inj_mask.rob_tag[rs_inj_bit % `ROB_TAG_WIDTH] = 1'b1;
+        "funct3": rs_inj_mask.uop_funct3[rs_inj_bit % `FUNCT3_WIDTH] = 1'b1;
+        "first":  rs_inj_mask.first_uop_valid = 1'b1;
+        "last":   rs_inj_mask.last_uop_valid = 1'b1;
+        "islsu":  rs_inj_mask.is_lsu = 1'b1;
+        default:  rs_inj_mask.vs2_data[rs_inj_bit % `VLEN] = 1'b1;
+      endcase
     end
+    // PE instructions are counted by their first uop; the uop with
+    // uop_index == INJ_LANE of the n-th one is the target
     always_comb begin
       int unsigned c;
-      rs_inj_mask = '0;
-      rs_inj_mask.vs2_data[rs_inj_bit % `VLEN] = 1'b1;
-      rs_dp2zvt_inj = rs_dp2zvt;
+      rs_inj_push = '0;
       c = rs_push_cnt;
       for (int k = 0; k < `NUM_DP_UOP; k++) begin
-        if (rs_valid_dp2zvt[k] && rs_dp2zvt[k].first_uop_valid && !rs_dp2zvt[k].is_lsu &&
-            (rs_dp2zvt[k].uop_funct3 == OPIVV || rs_dp2zvt[k].uop_funct3 == OPFVV)) begin
-          c++;
-          if (rs_inj_on && (rs_inj_n != 0) && (c == rs_inj_n))
-            rs_dp2zvt_inj[k] = rs_dp2zvt[k] ^ rs_inj_mask;
+        if (rs_valid_dp2zvt[k] && rs_is_pe(rs_dp2zvt[k])) begin
+          if (rs_dp2zvt[k].first_uop_valid) c++;
+          if (rs_inj_on && (rs_inj_n != 0) && (c == rs_inj_n) &&
+              (int'(rs_dp2zvt[k].uop_index) == rs_inj_lane))
+            rs_inj_push[k] = 1'b1;
         end
       end
       rs_mid_fire = rs_mid_on && (rs_inj_n != 0) && zvt_ft_g0 && (rs_g0_cnt + 1 == rs_inj_n);
@@ -916,18 +951,23 @@ module rvv_backend
         rs_push_cnt <= 0;
         rs_g0_cnt   <= 0;
       end else begin
+        int unsigned c;
+        c = rs_push_cnt;
         for (int k = 0; k < `NUM_DP_UOP; k++)
-          if (rs_valid_dp2zvt[k] && rs_dp2zvt[k].first_uop_valid && !rs_dp2zvt[k].is_lsu &&
-              (rs_dp2zvt[k].uop_funct3 == OPIVV || rs_dp2zvt[k].uop_funct3 == OPFVV)) begin
-            rs_push_cnt <= rs_push_cnt + 1;
-            if (rs_inj_on && (rs_inj_n != 0) && (rs_push_cnt + 1 == rs_inj_n))
-              rs_inj_log($sformatf("[VME_FT] %0t inject site=rs bit=%0d tag=%0d (RS payload, before issue)",
-                                   $time, rs_inj_bit, rs_dp2zvt[k].rob_tag));
-          end
+          if (rs_valid_dp2zvt[k] && rs_is_pe(rs_dp2zvt[k]) && rs_dp2zvt[k].first_uop_valid) c++;
+        rs_push_cnt <= c;
+        for (int k = 0; k < `NUM_DP_UOP; k++)
+          if (rs_valid_dp2zvt[k] && rs_inj_push[k])
+            // tag: the uop as the dispatcher handed it over (the expected one)
+            rs_inj_log($sformatf("[VME_FT] %0t cyc=%0d inject site=rs field=%s bit=%0d lane=%0d slot=%0d entry=%0d tag=%0d (stored RS payload, before issue)",
+                                 $time, vme.u_zvt_ft.cyc, rs_inj_field, rs_inj_bit, rs_inj_lane, k,
+                                 (int'(u_zvt_rs.wptr) + $countones(rs_valid_dp2zvt & ((`NUM_DP_UOP)'(1) << k) - 1'b1)) % `VME_FT_RS_DEPTH,
+                                 rs_dp2zvt[k].rob_tag));
         if (zvt_ft_g0) rs_g0_cnt <= rs_g0_cnt + 1;
         if (rs_mid_fire)
-          rs_inj_log($sformatf("[VME_FT] %0t inject site=rs_mid bit=%0d (stored RS entry after g0p0)",
-                               $time, rs_inj_bit));
+          rs_inj_log($sformatf("[VME_FT] %0t cyc=%0d inject site=rs_mid field=%s bit=%0d lane=%0d entry=%0d tag=%0d (stored RS entry, at the edge that accepts g0p0)",
+                               $time, vme.u_zvt_ft.cyc, rs_inj_field, rs_inj_bit, rs_inj_lane,
+                               u_zvt_rs.inj_idx, uop_rs2zvt[rs_inj_lane % `ZVT_LMUL].rob_tag));
       end
     end
   `endif
@@ -936,17 +976,14 @@ module rvv_backend
         .T              (ZVT_RS_t),
         .M              (`NUM_DP_UOP),
         .N              (`ZVT_LMUL),
-        .DEPTH          (`VME_FT_RS_DEPTH)
+        .DEPTH          (`VME_FT_RS_DEPTH),
+        .TW             (`ROB_TAG_WIDTH)
     ) u_zvt_rs (
         .clk            (clk),
         .rst_n          (rst_n),
         .push           (rs_valid_dp2zvt),
         .pushRdy        (),
-      `ifdef VME_FT_INJECT_ON
-        .datain         (rs_dp2zvt_inj),
-      `else
         .datain         (rs_dp2zvt),
-      `endif
         .almost_full    (zvt_rs_almost_full),
         .issue_vld      (uop_valid_rs2zvt),
         .issue_data     (uop_rs2zvt),
@@ -955,10 +992,25 @@ module rvv_backend
         .misc_pop       (pop_zvt2rs[0] & !zvt_rs_pe_pop),
         .rollback       (zvt_ft_rollback),
         .clear          (trap_flush_rvv)
+      `ifdef VME_FT_RSPAR_ON
+        ,
+        .datain_tag     (rs_tag_dp2zvt),
+        .wide           (zvt_rs_wide),
+        .issue_go       (uop_go_rs2zvt),
+        .par_err        (zvt_rs_par_err),
+        .par_blk        (zvt_rs_par_blk),
+        .par_trap       (zvt_rs_par_trap),
+        .par_tag        (zvt_rs_par_tag)
+      `endif
       `ifdef VME_FT_INJECT_ON
         ,
+        .inj_push       (rs_inj_push),
         .inj_flip       (rs_mid_fire),
-        .inj_mask       (rs_inj_mask)
+        .inj_head       (1'b0),
+        .inj_lane       ($clog2(`VME_FT_RS_DEPTH)'(rs_inj_lane)),
+        .inj_mask       (rs_inj_mask),
+        .inj_pmask      ('0),
+        .inj_tmask      ('0)
       `endif
     );
 
@@ -1253,7 +1305,11 @@ module rvv_backend
     (  
       .clk                          (clk),
       .rst_n                        (rst_n),
+    `ifdef VME_FT_RSPAR_ON
+      .uopVld                       (uop_go_rs2zvt),
+    `else
       .uopVld                       (uop_valid_rs2zvt),
+    `endif
       .uop                          (uop_rs2zvt),
       .uopRdy                       (pop_zvt2rs),
       .res_vme2rvv_vld              (res_vme2rvv_vld),
@@ -1276,6 +1332,13 @@ module rvv_backend
       .ftRollback                   (zvt_ft_rollback),
       .vmeFtTrap                    (vme_ft_trap),
       .vmeFtTrapTag                 (vme_ft_trap_tag),
+    `ifdef VME_FT_RSPAR_ON
+      .ftRsWide                     (zvt_rs_wide),
+      .ftRsParErr                   (zvt_rs_par_err),
+      .ftRsParBlk                   (zvt_rs_par_blk),
+      .ftRsParTrap                  (zvt_rs_par_trap),
+      .ftRsParTag                   (zvt_rs_par_tag),
+    `endif
     `ifdef VME_FT_INJECT_ON
       .ftG0Strobe                   (zvt_ft_g0),
     `endif

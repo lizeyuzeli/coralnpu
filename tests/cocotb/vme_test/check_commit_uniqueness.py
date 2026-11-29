@@ -126,6 +126,7 @@ class Trace:
         self.mismatches = []
         self.flushes = []
         self.flushed_insns = []
+        self.rspar = []  # RS payload parity blocks (VME_FT_RSPAR_ON)
         self.events = []
         evs = []
         for n, line in enumerate(lines, 1):
@@ -270,6 +271,9 @@ class Trace:
     def _on_VME_FT_L1_TRAP(self, time, n, f, raw):
         self.l1_traps.append((time, f, raw))
 
+    def _on_VME_FT_RSPAR(self, time, n, f, raw):
+        self.rspar.append((time, f, raw))
+
     def _on_VME_FT_MISMATCH(self, time, n, f, raw):
         self.mismatches.append((time, f, raw))
 
@@ -306,7 +310,7 @@ class Trace:
                 f"retired={i.retired}")
         out.append(f"injects={len(self.injects)} drains={len(self.drains)} "
                    f"rollbacks={len(self.rollbacks)} traps={len(self.traps)} "
-                   f"l1_traps={len(self.l1_traps)}")
+                   f"l1_traps={len(self.l1_traps)} rspar={len(self.rspar)}")
         return "\n".join(out)
 
 

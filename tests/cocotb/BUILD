@@ -256,6 +256,87 @@ verilator_cocotb_model(
     ],
 )
 
+# VME FT + RS payload parity (05 M7, 04 §4.2 part 2 / §4.3 combination 5).
+verilator_cocotb_model(
+    name = "vme_core_mini_axi_ft_rspar_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_RSPAR_ON",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    trace = False,
+    verilog_source = "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+    deps = [
+        "//hdl/verilog:sram_backdoor",
+    ],
+)
+
+# Same with the injection hooks; with no +VME_FT_INJ_* plusargs it must
+# behave exactly like vme_core_mini_axi_ft_rspar_model.
+verilator_cocotb_model(
+    name = "vme_core_mini_axi_ft_rspar_inject_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_RSPAR_ON",
+        "-DVME_FT_INJECT_ON",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    trace = False,
+    verilog_source = "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+    deps = [
+        "//hdl/verilog:sram_backdoor",
+    ],
+)
+
+# RS parity at RS depth 8 (no injection).
+verilator_cocotb_model(
+    name = "vme_core_mini_axi_ft_rspar_d8_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_RSPAR_ON",
+        "-DVME_FT_RS_DEPTH=8",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    trace = False,
+    verilog_source = "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+    deps = [
+        "//hdl/verilog:sram_backdoor",
+    ],
+)
+
+# RVV FT + VME FT + RS parity in one build: the RS parity trap shares
+# RvvCore.trap_valid_o with the RVV FT trap.
+verilator_cocotb_model(
+    name = "vme_core_mini_axi_ft_rspar_rvvft_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_RSPAR_ON",
+        "-DVME_FT_INJECT_ON",
+        "-DRVV_FT_ON",
+        "-DRVV_FT_INJECT_ON",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    trace = False,
+    verilog_source = "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+    deps = [
+        "//hdl/verilog:sram_backdoor",
+    ],
+)
+
 vcs_cocotb_model(
     name = "core_mini_axi_vcs_model",
     build_args = VCS_BUILD_ARGS,
