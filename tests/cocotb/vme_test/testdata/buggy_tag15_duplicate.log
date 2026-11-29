@@ -1,0 +1,16 @@
+[VME_RT_HANDSHAKE] 430000 PC=0x270 rob_tag=10 isStore=0 RETIRED
+[VME_FT_G0P0_DISPATCH] 498750 PC=0x2b0 tag=15 cnt=0 pass=0 blk=0
+[VME_FT_EXP_GRP] 507500 Captured expected groups: blk0=4 blk1=4 blk2=4 blk3=4
+[VME_FT_P0] 507500 blk=0 grp=0 slot=0
+[VME_FT_P1] 508750 blk=0 grp=0 slot=0 match=1 meta_ok=1 db_vld=1 db_slot=0 db_grp=0
+[VME_FT_COMMIT] 508750 blk=0 port=0 elem=0 bytes=4 mt=0 sub=0 data=0x0000155e grp=0 slot=0
+[VME_FT_COMMIT] 508750 blk=0 port=0 elem=1 bytes=4 mt=0 sub=0 data=0x00012e62 grp=0 slot=0
+[VME_FT_COMPLETE] 531250 ft_squash=0 blk_complete=1 db_vld=0000 had_data=1
+[VME_FT_DONE_CLEAR] 531250 ft_pass clears done for next instruction
+[VME_FT_G0P0_DISPATCH] 531250 PC=0x2b0 tag=15 cnt=0 pass=0 blk=0
+[VME_FT_EXP_GRP] 540000 Captured expected groups: blk0=4 blk1=4 blk2=4 blk3=4
+[VME_FT_P0] 540000 blk=0 grp=0 slot=1
+[VME_FT_P1] 541250 blk=0 grp=0 slot=1 match=1 meta_ok=1 db_vld=1 db_slot=1 db_grp=0
+[VME_FT_COMMIT] 541250 blk=0 port=0 elem=0 bytes=4 mt=0 sub=0 data=0x00002abc grp=0 slot=1
+[VME_FT_COMMIT] 541250 blk=0 port=0 elem=1 bytes=4 mt=0 sub=0 data=0x00025cc4 grp=0 slot=1
+[VME_RT_HANDSHAKE] 553750 PC=0x2b0 rob_tag=15 isStore=0 RETIRED

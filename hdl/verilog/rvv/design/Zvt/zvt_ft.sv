@@ -207,6 +207,13 @@ module zvt_ft (
   logic [NB-1:0][NG-1:0][NP-1:0][NBY-1:0] done;
   logic [NB-1:0][NG-1:0][NP-1:0][NBY-1:0] done_next;
 
+  // --- precise completion: track expected groups per block (04 §4.1) ----
+  // Save pe_exp_grp_i when first p0 arrives, track which groups seen
+  logic [NB-1:0][$clog2(`PROCESS_DELAY+1)-1:0] exp_grp_saved;
+  logic                                         exp_grp_captured;
+  logic [NB-1:0][NG-1:0]                        grp_seen;
+  logic [NB-1:0]                                blk_all_grp_seen;
+
   // --- completeness: every enabled byte of every expected group seen ---
   // Block completion if any p0 arrives this cycle (dupBuf register not yet updated)
   logic blk_complete_simple;
@@ -238,15 +245,64 @@ module zvt_ft (
       had_data <= 1'b1;
   end
 
-  // M4: Completion requires all expected groups fully compared (both p0 and p1 arrived and matched)
-  // Mismatch blocks ftPass until retry succeeds; trap exhaustion also blocks pass.
-  assign inst_complete = !ft_squash && !retry_exhausted && blk_complete_simple && (&(~db_vld)) && had_data;
+  // M5: Capture expected groups when first data arrives for precise completion
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n || flush) begin
+      exp_grp_saved    <= '0;
+      exp_grp_captured <= 1'b0;
+      grp_seen         <= '0;
+    end else if (inst_complete) begin
+      exp_grp_captured <= 1'b0;  // Reset for next instruction
+      grp_seen         <= '0;
+    end else if (rollback_i) begin
+      // M5: Clear grp_seen on rollback - retry must rebuild completion from scratch
+      // Preserve exp_grp_saved since it's the same logical instruction
+      grp_seen         <= '0;
+    end else begin
+      // Capture expected groups on first p0
+      if (!exp_grp_captured && |cap_p0) begin
+        exp_grp_saved    <= pe_exp_grp_i;
+        exp_grp_captured <= 1'b1;
+      end
+      // Track which groups have been seen (p1 arrived and cleared dupBuf)
+      // A group is complete when p1 arrives, compares, and dupBuf clears
+      for (int b = 0; b < NB; b++)
+        if (cap_p1[b] && db_vld[b])
+          grp_seen[b][db_grp[b]] <= 1'b1;
+    end
+  end
+
+  // M5: Check if all expected groups have been seen for each enabled block
+  always_comb begin
+    for (int b = 0; b < NB; b++) begin
+      blk_all_grp_seen[b] = 1'b1;
+      // Check if this block is enabled (exp_grp > 0)
+      if (exp_grp_saved[b] > 0) begin
+        // Check all expected groups (0 to exp_grp-1) have been seen
+        for (int g = 0; g < NG; g++)
+          if (g < exp_grp_saved[b] && !grp_seen[b][g])
+            blk_all_grp_seen[b] = 1'b0;
+      end
+    end
+  end
+
+  // M5: Precise completion - all enabled blocks must have seen all expected groups
+  // and dupBuf must be empty (no pending compares)
+  assign inst_complete = exp_grp_captured && (&blk_all_grp_seen)
+                         && blk_complete_simple && (&(~db_vld))
+                         && !ft_squash && !retry_exhausted;
   assign ft_pass_o = inst_complete;
 
 `ifndef SYNTHESIS
   // Enhanced debug for M3: track slot/group and completeness
   always_ff @(posedge clk) begin
     if (rst_n && !flush) begin
+      // M5: Log expected groups capture
+      if (!exp_grp_captured && |cap_p0) begin
+        $display("[VME_FT_EXP_GRP] %0t Captured expected groups: blk0=%0d blk1=%0d blk2=%0d blk3=%0d",
+                 $time, pe_exp_grp_i[0], pe_exp_grp_i[1], pe_exp_grp_i[2], pe_exp_grp_i[3]);
+      end
+
       // Log each p0/p1 arrival with slot and group info
       for (int b = 0; b < NB; b++) begin
         if (cap_p0[b])
@@ -274,10 +330,14 @@ module zvt_ft (
         end
       end
 
-      // Log inst_complete with detailed state
-      if (inst_complete)
-        $display("[VME_FT_COMPLETE] %0t ft_squash=%b blk_complete=%b db_vld=%b had_data=%b",
-                 $time, ft_squash, blk_complete_simple, db_vld, had_data);
+      // M5: Log inst_complete with precise completion state
+      if (inst_complete) begin
+        $display("[VME_FT_COMPLETE] %0t ft_squash=%b blk_complete=%b db_vld=%b all_grp_seen=%b",
+                 $time, ft_squash, blk_complete_simple, db_vld, blk_all_grp_seen);
+        for (int b = 0; b < NB; b++)
+          if (exp_grp_saved[b] > 0)
+            $display("  blk=%0d exp_grp=%0d seen_mask=%b", b, exp_grp_saved[b], grp_seen[b]);
+      end
 
       // Log ft_squash transitions
       if (ft_squash_set && !ft_squash)

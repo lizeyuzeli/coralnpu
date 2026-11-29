@@ -1,0 +1,55 @@
+`verilator_config
+
+// Expose top-level module ports for Cocotb
+public -module "zvt_ft_precise_completion_wrapper" -var "clk"
+public -module "zvt_ft_precise_completion_wrapper" -var "rst_n"
+public -module "zvt_ft_precise_completion_wrapper" -var "flush"
+
+// Simple driving interface
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_valid_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_block_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_group_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_pass_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_mt_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_sub_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_data_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_slot_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_fpexp_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_exp_grp_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "tb_all_exp_grp_i"
+
+// FT outputs for monitoring
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_pe_sel_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_wen_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_mt_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_sub_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_data_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_fpexp_vld_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_fpexp_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_fpexp_rdy_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_pass_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_mismatch_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "rollback_i"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_trap_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "ft_trap_tag_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "rob_tag_i"
+
+// Monitoring snapshots
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_ft_pass_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_p0_accepted_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_p1_accepted_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_active_block_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_active_group_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_db_vld_o"
+
+// Same-edge receive monitor (multi-block checker)
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_cycle_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_rx_vld_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_rx_multi_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_rx_blk_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_rx_grp_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_rx_pass_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_rx_match_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_rx_bad_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_rtl_db_vld_o"
+public -module "zvt_ft_precise_completion_wrapper" -var "mon_rtl_pass_o"

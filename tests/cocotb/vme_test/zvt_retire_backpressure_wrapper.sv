@@ -58,6 +58,21 @@ module zvt_retire_backpressure_wrapper (
   output logic [`ROB_TAG_WIDTH-1:0] vmeFtTrapTag_out,
 `endif
 
+  // Additional dispatch monitoring (combinational for immediate visibility)
+  output logic [`ROB_TAG_WIDTH-1:0] uop_rob_tag_comb,
+  output logic [4:0]              uop_dst_index_comb,
+
+  // g0p0 dispatch detection (sampled)
+  output logic                    g0p0_dispatch_sampled,
+  output logic [`ROB_TAG_WIDTH-1:0] g0p0_rob_tag_sampled,
+  output logic [3:0]              g0p0_tile_sampled,
+
+  // Dispatch gating signals (sampled for waiting analysis)
+  output logic                    rtCmdRdy_sampled,
+  output logic                    peCmdVld_sampled,
+  output logic                    hitRaw_sampled,
+  output logic                    blkCmdRdy_0_sampled,
+
   input  logic                    flush
 );
 
@@ -68,6 +83,10 @@ module zvt_retire_backpressure_wrapper (
 
   assign uopVld_out = uopVld;
   assign uopRdy_out = uopRdy;
+
+  // Combinational outputs for immediate tag visibility (lane 0 carries tag)
+  assign uop_rob_tag_comb = uop[0].rob_tag;
+  assign uop_dst_index_comb = uop[0].dst_index;
 
   // Internal signals for zvt retire interface
   logic vmeRtVld_internal;
@@ -85,11 +104,38 @@ module zvt_retire_backpressure_wrapper (
       mtInfo_pop_sampled <= '0;
       mtInfo_clear_sampled <= 1'b0;
       ft_mismatch_sampled <= 1'b0;
+      g0p0_dispatch_sampled <= 1'b0;
+      g0p0_rob_tag_sampled <= '0;
+      g0p0_tile_sampled <= '0;
+      rtCmdRdy_sampled <= 1'b0;
+      peCmdVld_sampled <= 1'b0;
+      hitRaw_sampled <= 1'b0;
+      blkCmdRdy_0_sampled <= 1'b0;
     end else begin
       vmeRtVld_sampled <= vmeRtVld_internal;
       vmeRt_rob_tag_sampled <= vmeRt_internal.rob_tag;
       vmeRt_isStore_sampled <= vmeRt_internal.isStore;
       vmeRt_mtIdxVld_sampled <= vmeRt_internal.mtIdxVld;
+
+      // Sample g0p0 dispatch from PE array (access via hierarchical reference)
+`ifdef VME_FT_ON
+      g0p0_dispatch_sampled <= zvt_inst.zvtPeArray.cntEn &&
+                               (zvt_inst.zvtPeArray.cnt == 0) &&
+                               (zvt_inst.zvtPeArray.pass == 0);
+      g0p0_rob_tag_sampled <= zvt_inst.zvtPeArray.peCmd[0].rob_tag;
+      g0p0_tile_sampled <= zvt_inst.zvtPeArray.peCmd[0].dst_index[4:1];
+`else
+      g0p0_dispatch_sampled <= zvt_inst.zvtPeArray.cntEn &&
+                               (zvt_inst.zvtPeArray.cnt == 0);
+      g0p0_rob_tag_sampled <= zvt_inst.zvtPeArray.peCmd[0].rob_tag;
+      g0p0_tile_sampled <= zvt_inst.zvtPeArray.peCmd[0].dst_index[4:1];
+`endif
+
+      // Sample dispatch gating signals for waiting analysis
+      rtCmdRdy_sampled <= zvt_inst.zvtCtrl.rtCmdRdy;
+      peCmdVld_sampled <= zvt_inst.zvtCtrl.peCmdVld[0];
+      hitRaw_sampled <= zvt_inst.zvtPeArray.hitRaw;
+      blkCmdRdy_0_sampled <= zvt_inst.zvtPeArray.blkCmdRdy[0];
 
       // Access internal signals from zvt instance via hierarchical reference
       mtRtInfoVld_sampled <= zvt_inst.mtRtInfoVld;

@@ -417,6 +417,9 @@ async def vme_matmul_int8_test(fixture):
         dict(impl="vtmms_mt0", signed_a=True, init=1, tm=16, tn=16, tk=3),
         # Tail case: elements outside [0,tm)x[0,tn) must keep their preload.
         dict(impl="vtmms_mt0", signed_a=True, init=1, tm=5, tn=7, tk=3),
+        # M5: high-half active with different group counts per block
+        # tm=11, tn=11 -> expected groups [4,4,2,2] per 04 §4.1
+        dict(impl="vtmmu_mt0", signed_a=False, init=1, tm=11, tn=11, tk=3),
         # tk=1 single-row dot product.
         dict(impl="vtmmu_mt0", signed_a=False, init=1, tm=16, tn=16, tk=1),
     ]

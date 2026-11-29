@@ -13,12 +13,35 @@
 # limitations under the License.
 
 load("@coralnpu_hw//third_party/python:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_test")
 load("//rules:coco_tb.bzl", "cocotb_test_suite", "verilator_cocotb_model")
 load("//rules:coralflow_test.bzl", "coralflow_test")
 load("//rules:coralnpu_v2.bzl", "coralnpu_v2_binary")
 load(
     "//tests/cocotb:build_defs.bzl",
     "VERILATOR_BUILD_ARGS",
+)
+
+py_test(
+    name = "check_commit_uniqueness_test",
+    size = "small",
+    srcs = [
+        "check_commit_uniqueness.py",
+        "check_commit_uniqueness_test.py",
+    ],
+    data = [
+        "testdata/buggy_tag15_duplicate.log",
+        "testdata/legal_5x7_and_dual_macc.log",
+    ],
+    env = {
+        "COMMIT_UNIQUENESS_CHECKER": "$(rlocationpath :check_commit_uniqueness.py)",
+        "BUGGY_TAG15_LOG": "$(rlocationpath :testdata/buggy_tag15_duplicate.log)",
+        "LEGAL_5X7_DUAL_LOG": "$(rlocationpath :testdata/legal_5x7_and_dual_macc.log)",
+    },
+    main = "check_commit_uniqueness_test.py",
+    deps = [
+        "@bazel_tools//tools/python/runfiles",
+    ],
 )
 
 VME_TEST_TESTCASES = [
@@ -482,6 +505,118 @@ cocotb_test_suite(
         "size": "large",
     },
     verilator_model = ":zvt_retire_backpressure_inject_model",
+)
+
+# Dispatch interval measurement: no injection, no backpressure
+# BEGIN_TESTCASES_FOR_zvt_dispatch_interval_test
+ZVT_DISPATCH_INTERVAL_TESTCASES = [
+    "zvt_dispatch_interval_test",
+]
+# END_TESTCASES_FOR_zvt_dispatch_interval_test
+
+cocotb_test_suite(
+    name = "zvt_dispatch_interval_test",
+    simulators = ["verilator"],
+    testcases = ZVT_DISPATCH_INTERVAL_TESTCASES,
+    testcases_vname = "ZVT_DISPATCH_INTERVAL_TESTCASES",
+    tests_kwargs = {
+        "hdl_toplevel": "zvt_retire_backpressure_wrapper",
+        "waves": False,
+        "seed": "42",
+        "test_module": ["zvt_dispatch_interval_test.py"],
+        "deps": [
+            "@bazel_tools//tools/python/runfiles",
+        ],
+        "size": "medium",
+    },
+    verilator_model = ":zvt_retire_backpressure_model",  # NO injection model
+)
+
+# Dispatch interval measurement with full-core program (no injection, no backpressure)
+coralflow_test(
+    name = "vme_test_ft_dispatch_interval",
+    size = "medium",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_mset_vtmmu_sequence_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    testcases = ["vme_mset_vtmmu_sequence_test"],
+    targets = ["verilator"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# Minimum dispatch interval: module-level test with second instruction sent ASAP
+# BEGIN_TESTCASES_FOR_zvt_min_dispatch_test
+ZVT_MIN_DISPATCH_TESTCASES = [
+    "zvt_min_dispatch_interval_test",
+]
+# END_TESTCASES_FOR_zvt_min_dispatch_test
+
+cocotb_test_suite(
+    name = "zvt_min_dispatch_test",
+    simulators = ["verilator"],
+    testcases = ZVT_MIN_DISPATCH_TESTCASES,
+    testcases_vname = "ZVT_MIN_DISPATCH_TESTCASES",
+    tests_kwargs = {
+        "hdl_toplevel": "zvt_retire_backpressure_wrapper",
+        "waves": False,
+        "seed": "42",
+        "test_module": ["zvt_min_dispatch_test.py"],
+        "deps": [
+            "@bazel_tools//tools/python/runfiles",
+        ],
+        "size": "medium",
+    },
+    verilator_model = ":zvt_retire_backpressure_model",
+)
+
+# zvt_ft precise completion test - verifies completion waits for all expected groups
+verilator_cocotb_model(
+    name = "zvt_ft_precise_completion_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DVME_FT_ON",
+        "-DTB_SUPPORT",
+    ],
+    hdl_toplevel = "zvt_ft_precise_completion_wrapper",
+    trace = False,
+    verilog_sources = [
+        "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+        ":zvt_ft_precise_completion_wrapper.sv",
+    ],
+    vlt_tpl = ":zvt_ft_precise_completion.vlt",
+    deps = [],
+)
+
+# BEGIN_TESTCASES_FOR_zvt_precise_completion_test
+ZVT_PRECISE_COMPLETION_TESTCASES = [
+    "zvt_precise_completion_tm11_tn11_test",
+    "zvt_precise_completion_multiblock_4_4_2_2_test",
+]
+# END_TESTCASES_FOR_zvt_precise_completion_test
+
+cocotb_test_suite(
+    name = "zvt_precise_completion_test",
+    simulators = ["verilator"],
+    testcases = ZVT_PRECISE_COMPLETION_TESTCASES,
+    testcases_vname = "ZVT_PRECISE_COMPLETION_TESTCASES",
+    tests_kwargs = {
+        "hdl_toplevel": "zvt_ft_precise_completion_wrapper",
+        "waves": False,
+        "seed": "42",
+        "test_module": ["zvt_precise_completion_test.py"],
+        "deps": [
+            "@bazel_tools//tools/python/runfiles",
+        ],
+        "size": "medium",
+    },
+    verilator_model = ":zvt_ft_precise_completion_model",
 )
 
 

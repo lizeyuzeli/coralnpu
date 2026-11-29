@@ -255,6 +255,22 @@ module zvt_pe_array (
   cdffr #(.T(logic)) regPass (.q(pass), .clk(clk), .rst_n(rst_n), .e(cntEn), .c(flush), .d(passNext));
   assign cntCr    = pass && (cnt == cntMax00);
   assign cntEn    = canStart && blkCmdRdy[0] && !flush;
+
+  // Monitor g0p0 dispatch for performance measurement
+  always_ff @(posedge clk) begin
+    if (rst_n && cntEn && cnt == 0 && pass == 0) begin
+`ifdef TB_SUPPORT
+      $display("[VME_FT_G0P0_DISPATCH] %0t PC=0x%0h tag=%0d cnt=%0d pass=%0d blk=0",
+               $time, peCmd[0].uop_pc, peCmd[0].rob_tag, cnt, pass);
+      // M5: Log expected groups at dispatch for precise completion validation
+      $display("[VME_FT_G0P0_EXP_GRP] %0t At dispatch: blk0=%0d blk1=%0d blk2=%0d blk3=%0d",
+               $time, ftExpGrp_comb[0], ftExpGrp_comb[1], ftExpGrp_comb[2], ftExpGrp_comb[3]);
+`else
+      $display("[VME_FT_G0P0_DISPATCH] %0t tag=%0d cnt=%0d pass=%0d blk=0",
+               $time, peCmd[0].rob_tag, cnt, pass);
+`endif
+    end
+  end
 `else
   assign cntCr    = cnt == cntMax00;
   assign cntEn    = canStart && blkCmdRdy[0];
@@ -407,10 +423,27 @@ module zvt_pe_array (
   // is fully checked. block 0 always works; block 1 only when tn > TE/2;
   // blocks 2 and 3 only when tm > TE/2, and then for cntMax10+1 groups.
   localparam logic [$clog2(`PROCESS_DELAY+1)-1:0] FT_GRP_W = $clog2(`PROCESS_DELAY+1);
-  assign ftExpGrp[0] = FT_GRP_W'(cntMax00) + FT_GRP_W'(1);
-  assign ftExpGrp[1] = vbHiActive ? FT_GRP_W'(cntMax00) + FT_GRP_W'(1) : '0;
-  assign ftExpGrp[2] = vaHiActive ? FT_GRP_W'(cntMax10) + FT_GRP_W'(1) : '0;
-  assign ftExpGrp[3] = (vaHiActive && vbHiActive) ? FT_GRP_W'(cntMax10) + FT_GRP_W'(1) : '0;
+
+  // M5: Combinational calculation based on current peCmd
+  logic [`NUM_BLK-1:0][$clog2(`PROCESS_DELAY+1)-1:0] ftExpGrp_comb;
+  assign ftExpGrp_comb[0] = FT_GRP_W'(cntMax00) + FT_GRP_W'(1);
+  assign ftExpGrp_comb[1] = vbHiActive ? FT_GRP_W'(cntMax00) + FT_GRP_W'(1) : '0;
+  assign ftExpGrp_comb[2] = vaHiActive ? FT_GRP_W'(cntMax10) + FT_GRP_W'(1) : '0;
+  assign ftExpGrp_comb[3] = (vaHiActive && vbHiActive) ? FT_GRP_W'(cntMax10) + FT_GRP_W'(1) : '0;
+
+  // M5: Register at g0p0 dispatch to provide stable value throughout instruction execution
+  logic [`NUM_BLK-1:0][$clog2(`PROCESS_DELAY+1)-1:0] ftExpGrpReg;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      ftExpGrpReg <= '0;
+    end else if (cntEn && cnt == 0 && pass == 0) begin
+      // At g0p0 dispatch, capture expected groups for this instruction
+      ftExpGrpReg <= ftExpGrp_comb;
+    end
+  end
+
+  // Output registered version for stable FT access
+  assign ftExpGrp = ftExpGrpReg;
 `endif
 
 // pe block
