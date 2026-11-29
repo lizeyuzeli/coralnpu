@@ -399,10 +399,41 @@ module zvt (
 `endif
 
   // register rt valid
+`ifdef VME_FT_ON
+  // FT: the valid chain is cleared by flush. The mtInfo FIFOs are cleared
+  // only on the flush cycle, so a record already on its way (a PE pass or a
+  // misc retire one to three cycles earlier) would otherwise land after the
+  // flush, pair with the next instruction's rtCmd entry and retire it before
+  // its own check.
+  logic ftMiscRtVldQ, ftBlk0RtVldQ, ftBlk1RtVldQ, ftBlk3RtVldQ;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      ftMiscRtVldQ <= 1'b0;
+      ftBlk0RtVldQ <= 1'b0;
+      ftBlk1RtVldQ <= 1'b0;
+      ftBlk3RtVldQ <= 1'b0;
+    end else if (flush) begin
+      ftMiscRtVldQ <= 1'b0;
+      ftBlk0RtVldQ <= 1'b0;
+      ftBlk1RtVldQ <= 1'b0;
+      ftBlk3RtVldQ <= 1'b0;
+    end else begin
+      ftMiscRtVldQ <= miscRtVld;
+      ftBlk0RtVldQ <= peRtVldSrc[0];
+      ftBlk1RtVldQ <= ftBlk0RtVldQ;
+      ftBlk3RtVldQ <= ftBlk1RtVldQ;
+    end
+  end
+  assign miscRtVldD1 = ftMiscRtVldQ;
+  assign blkRtVld[0] = ftBlk0RtVldQ;
+  assign blkRtVld[1] = ftBlk1RtVldQ;
+  assign blkRtVld[3] = ftBlk3RtVldQ;
+`else
   dff regMiscRtVld (.q(miscRtVldD1), .clk(clk), .rst_n(rst_n), .d(miscRtVld));
   dff regBlk0RtVld (.q(blkRtVld[0]), .clk(clk), .rst_n(rst_n), .d(peRtVldSrc[0]));
   dff regBlk1RtVld (.q(blkRtVld[1]), .clk(clk), .rst_n(rst_n), .d(blkRtVld[0]));
   dff regBlk3RtVld (.q(blkRtVld[3]), .clk(clk), .rst_n(rst_n), .d(blkRtVld[1]));
+`endif
 
   assign blkRtVld[2] = blkRtVld[1];
 
@@ -874,7 +905,13 @@ module zvt (
   end
 
   // all info is ready
+`ifdef VME_FT_ON
+  // nothing retires on the flush cycle: whatever is still here is younger
+  // than the trap being taken
+  assign vmeRtVld = vmeRtCmdVldD1 && (&mtRtInfoVld) && !flush;
+`else
   assign vmeRtVld = vmeRtCmdVldD1 && (&mtRtInfoVld);
+`endif
 
 `ifdef TB_SUPPORT
   assign vmeRt.inst_pc = vmeRtCmdD1.inst_pc;

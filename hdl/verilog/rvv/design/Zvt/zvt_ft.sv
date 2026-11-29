@@ -29,9 +29,16 @@
 // cycle) stops issue. Once the array has drained, the RS view and the
 // array's group/slot counters are rewound to the head, which is reissued with
 // its done mask kept, and everything younger is redone from scratch (younger
-// instructions never commit, so they have nothing to keep). After
-// VME_FT_RETRY_MAX rollbacks of the same head, the next mismatch reports a
-// trap with the head's rob_tag instead, and issue stays stopped until flush.
+// instructions never commit, so they have nothing to keep). The
+// VME_FT_RETRY_MAX-th consecutive failure of the same head (04 §4.1 part 4,
+// §5.2) reports a trap with the head's rob_tag instead of a rollback, and
+// issue stays stopped until flush: with the default 3, two failures roll back
+// and the third traps, so at most 3 attempts are issued. RETRY_MAX=0 (detect
+// only) traps on the first failure, like 1.
+//
+// Recovery starts at the head's first failing compare rather than waiting
+// for its last one: nothing younger can have written the tile, and the
+// head's elements that did not commit are simply redone.
 //
 // fflags: the mul-stage flags of a group count once any element of it
 // commits, each element's adder flags count when that element commits. They
@@ -283,7 +290,9 @@ module zvt_ft #(
     proto_err     = |(cap_p0 & db_vld);
     fail_now      = idle && (head_fail_now || next_fail_now || orphan_now || proto_err);
   end
-  assign ft_pass_o     = pass_now;
+  // a pass on the flush cycle belongs to flushed work: it must not release,
+  // retire or start a retire record
+  assign ft_pass_o     = pass_now && !flush;
   assign ft_mismatch_o = fail_now;
   assign pass_tag_o    = s_tag[h];
   assign pass_pc_o     = s_pc[h];
@@ -445,8 +454,10 @@ module zvt_ft #(
   // ------------------------------------------------------------------
   // rollback / trap
   // ------------------------------------------------------------------
+  // retry_cnt = rollbacks of this head so far; the failure being handled is
+  // number retry_cnt+1, and the RETRY_MAX-th one traps
   logic retry_left;
-  assign retry_left = (int'(retry_cnt) < RETRY_MAX);
+  assign retry_left = (int'(retry_cnt) + 1 < RETRY_MAX);
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -521,7 +532,7 @@ module zvt_ft #(
   //   +VME_FT_INJ_INSN=<k>                 k-th PE instruction (1-based) ...
   //   +VME_FT_INJ_GRP=<g>                  ... its group g only (default any)
   //   +VME_FT_INJ_ATT=<m>                  first eligible write of each of its
-  //                                        first m attempts (m > RETRY_MAX
+  //                                        first m attempts (m >= RETRY_MAX
   //                                        exhausts the retries)
   // A write is eligible when it is the chosen copy of the chosen block and
   // the chosen bit's byte is enabled, so every fire is observable.
@@ -641,6 +652,8 @@ module zvt_ft #(
     string path;
     tr_fd = 0;
     if ($value$plusargs("VME_FT_TRACE=%s", path)) tr_fd = $fopen(path, "a");
+    // compiled configuration, so a bench can check what it runs against
+    tr($sformatf("[VME_FT_CFG] 0 retry_max=%0d raw_gap=%0d", RETRY_MAX, `VME_FT_RAW_GAP));
   end
   function automatic void tr(string line);
     $display("%s", line);

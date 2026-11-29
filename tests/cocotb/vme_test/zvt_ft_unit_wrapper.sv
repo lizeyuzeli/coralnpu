@@ -56,7 +56,27 @@ module zvt_ft_unit_wrapper (
   output logic [3:0]                rtq_count_o,
   output logic [3:0]                mtinfo_count_o,
   output logic                      mt_wr_o,       // any write into zvt_mt
-  output logic                      zvt_busy_o
+  output logic                      zvt_busy_o,
+
+  // zvt_ft's pass this cycle (combinational, before any flush gating), so
+  // the bench can place a flush on the pass cycle itself
+  output logic                      pass_now_o,
+
+  // per-cycle snapshot of the retire side, taken at the rising edge that
+  // ends cycle snap_cyc_o (zvt_ft's own cycle counter, as in the trace):
+  // the real occupancy of rtCmdRs and of each mtInfoRs during that cycle,
+  // the pushes into them, the retire handshake, and the pass/flush inputs
+  output logic [31:0]               snap_cyc_o,
+  output logic                      snap_flush_o,
+  output logic                      snap_pass_o,       // ft_pass as zvt sees it
+  output logic                      snap_pass_raw_o,   // zvt_ft pass_now, before flush gating
+  output logic [3:0]                snap_blkrt_o,      // blkRtVld[3:0]
+  output logic [3:0]                snap_mti_push_o,   // mtInfo[i].Vld
+  output logic [3:0][3:0]           snap_mti_cnt_o,    // mtInfoRs[i].entry_count
+  output logic                      snap_rtq_push_o,
+  output logic [3:0]                snap_rtq_cnt_o,    // rtCmdRs.entry_count
+  output logic                      snap_hs_o,         // vmeRtVld && vmeRtRdy
+  output logic [`ROB_TAG_WIDTH-1:0] snap_hs_tag_o
 );
 
   localparam int M = `NUM_DP_UOP;
@@ -200,18 +220,35 @@ module zvt_ft_unit_wrapper (
       zvt_busy_o     <= busy;
     end
   end
-  // queue occupancy: rtCmd entries and block-0 mtInfo entries
-  logic [3:0] rtq_cnt, mti_cnt;
+  // queue occupancy: the real entry counts of rtCmdRs and mtInfoRs
+  assign rtq_count_o    = 4'(zvt_inst.rtCmdRs.entry_count);
+  assign mtinfo_count_o = 4'(zvt_inst.store_mt_info[0].mtInfoRs.entry_count);
+
+  assign pass_now_o = zvt_inst.u_zvt_ft.pass_now;
+  logic [3:0][3:0] mti_cnt;
+  assign mti_cnt[0] = 4'(zvt_inst.store_mt_info[0].mtInfoRs.entry_count);
+  assign mti_cnt[1] = 4'(zvt_inst.store_mt_info[1].mtInfoRs.entry_count);
+  assign mti_cnt[2] = 4'(zvt_inst.store_mt_info[2].mtInfoRs.entry_count);
+  assign mti_cnt[3] = 4'(zvt_inst.store_mt_info[3].mtInfoRs.entry_count);
   always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n || flush) begin
-      rtq_cnt <= '0;
-      mti_cnt <= '0;
+    if (!rst_n) begin
+      snap_cyc_o <= '0; snap_flush_o <= 1'b0; snap_pass_o <= 1'b0; snap_blkrt_o <= '0;
+      snap_pass_raw_o <= 1'b0;
+      snap_mti_push_o <= '0; snap_mti_cnt_o <= '0; snap_rtq_push_o <= 1'b0;
+      snap_rtq_cnt_o <= '0; snap_hs_o <= 1'b0; snap_hs_tag_o <= '0;
     end else begin
-      rtq_cnt <= rtq_cnt + 4'(zvt_inst.rtCmdVld && zvt_inst.rtCmdRdy) - 4'(rt_vld && vmeRtRdy_i);
-      mti_cnt <= mti_cnt + 4'(zvt_inst.mtInfo[0].Vld) - 4'(rt_vld && vmeRtRdy_i);
+      snap_cyc_o      <= 32'(zvt_inst.u_zvt_ft.cyc);
+      snap_flush_o    <= flush;
+      snap_pass_o     <= zvt_inst.ft_pass;
+      snap_pass_raw_o <= zvt_inst.u_zvt_ft.pass_now;
+      snap_blkrt_o    <= zvt_inst.blkRtVld;
+      for (int i = 0; i < 4; i++) snap_mti_push_o[i] <= zvt_inst.mtInfo[i].Vld;
+      snap_mti_cnt_o  <= mti_cnt;
+      snap_rtq_push_o <= zvt_inst.rtCmdVld && zvt_inst.rtCmdRdy;
+      snap_rtq_cnt_o  <= 4'(zvt_inst.rtCmdRs.entry_count);
+      snap_hs_o       <= rt_vld && vmeRtRdy_i;
+      snap_hs_tag_o   <= rt.rob_tag;
     end
   end
-  assign rtq_count_o    = rtq_cnt;
-  assign mtinfo_count_o = mti_cnt;
 
 endmodule

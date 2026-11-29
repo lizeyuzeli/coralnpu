@@ -217,6 +217,26 @@ verilator_cocotb_model(
     ],
 )
 
+# VME_FT_RETRY_MAX=0: detect only, the first failure traps (04 §4.3).
+verilator_cocotb_model(
+    name = "vme_core_mini_axi_ft_max0_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_INJECT_ON",
+        "-DVME_FT_RETRY_MAX=0",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    trace = False,
+    verilog_source = "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+    deps = [
+        "//hdl/verilog:sram_backdoor",
+    ],
+)
+
 # Same with the RS at depth 8 (04 §4.3 compile combination 4).
 verilator_cocotb_model(
     name = "vme_core_mini_axi_ft_d8_model",

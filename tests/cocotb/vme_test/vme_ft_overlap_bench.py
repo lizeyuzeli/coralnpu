@@ -49,16 +49,25 @@ def info(fmt, *args):
 TE = 16
 TRACE = "vme_ft_trace.log"  # must match +VME_FT_TRACE in BUILD
 RAW_GAP = 6
-RETRY_MAX = 3
 _SYMBOLS = ["ov_a", "ov_b", "ov_c_init", "ov_out", "ov_tm", "ov_tn", "ov_tk",
             "ov_fflags", "ov_impl", "ov_pair_diff", "ov_pair_same", "ov_triple",
-            "ov_fp_pair"]
+            "ov_fp_pair", "ov_trap_fe"]
 _TILES = {
     "ov_pair_diff": (0, 4),
     "ov_pair_same": (0, 0),
     "ov_triple": (0, 4, 8),
     "ov_fp_pair": (0, 4),
+    "ov_trap_fe": (0,),
 }
+
+
+def _rtl_retry_max():
+    """VME_FT_RETRY_MAX of the compiled RTL, from its [VME_FT_CFG] line."""
+    with open(TRACE) as fh:
+        for line in fh:
+            if line.startswith("[VME_FT_CFG]"):
+                return int(line.split("retry_max=")[1].split()[0])
+    raise AssertionError("no [VME_FT_CFG] line in the trace")
 
 
 def _load_checker():
@@ -136,7 +145,8 @@ class Case:
         return outs
 
 
-async def _run(fixture, case, timeout=300000, wait_halt=True, dut=None):
+async def _run(fixture, case, timeout=300000, wait_halt=True, dut=None,
+               until="[VME_FT_L1_TRAP]"):
     """Reset, load, run one case; return (trace, outputs, fflags)."""
     r = runfiles.Create()
     elf = r.Rlocation("coralnpu_hw/tests/cocotb/vme_test/vme_ft_overlap_test.elf")
@@ -167,7 +177,7 @@ async def _run(fixture, case, timeout=300000, wait_halt=True, dut=None):
             await ClockCycles(core.dut.io_aclk, 200)
             with open(TRACE) as fh:
                 fh.seek(start)
-                if "[VME_FT_L1_TRAP]" in fh.read():
+                if until in fh.read():
                     break
         await ClockCycles(core.dut.io_aclk, 50)
     with open(TRACE) as fh:
@@ -208,8 +218,8 @@ def _check_trace(case, tr, n_insn=None, retire=True):
         assert rt == sorted(rt), f"{case.name}: out-of-order retire {rt}"
 
 
-def _log_key_events(case, tr, kinds=("ISSUE", "PASS", "DRAIN", "ROLLBACK", "TRAP",
-                                     "L1_TRAP", "INJECT", "HANDSHAKE")):
+def _log_key_events(case, tr, kinds=("ISSUE", "MISMATCH", "PASS", "DRAIN", "ROLLBACK",
+                                     "TRAP", "L1_TRAP", "INJECT", "HANDSHAKE", "FLUSH")):
     keep = [raw for _, k, _, raw in tr.events if any(k.endswith(x) for x in kinds)
             and not ("HANDSHAKE" in k and "isPe=0" in raw)]
     info("[%s] key events:\n  %s", case.name, "\n  ".join(keep))
@@ -340,7 +350,8 @@ async def vme_ft_overlap_fp_test(fixture):
     tr, outs, fflags = await _run(fixture, case)
     _check_trace(case, tr)
     _check_values(case, outs)
-    assert fflags & 0x14 == 0, f"spurious fflags 0x{fflags:x}"
+    assert fflags == 0, f"spurious fflags 0x{fflags:x}"
+    info("[overlap_fp_clean] fflags=0x%x", fflags)
 
 
 # ---------------------------------------------------------------------------
@@ -387,29 +398,45 @@ async def vme_ft_inj_old_young_test(fixture):
 
 @coralflow_test
 async def vme_ft_inj_retry_ok_test(fixture):
-    """insn0 fails in RETRY_MAX consecutive attempts, the last retry passes.
+    """insn0 fails RETRY_MAX-1 times in a row, its RETRY_MAX-th attempt passes.
 
-    +VME_FT_INJ_SITE=p1 +VME_FT_INJ_INSN=1 +VME_FT_INJ_ATT=3 (RETRY_MAX=3)
+    04 §4.1 / §5.2: the trap comes on the RETRY_MAX-th consecutive failure,
+    so with the default 3 the first two failures roll back and the third
+    attempt must pass in order, with no trap.
+    +VME_FT_INJ_SITE=p1 +VME_FT_INJ_INSN=1 +VME_FT_INJ_ATT=2 (RETRY_MAX=3)
     """
+    retry_max = _rtl_retry_max()
+    assert retry_max >= 2, f"needs RETRY_MAX >= 2, RTL has {retry_max}"
+    nfail = retry_max - 1
     case = Case("inj_retry_ok", "ov_pair_diff", 16, 16, 4, seed=61)
     tr, outs, _ = await _run(fixture, case)
     _log_key_events(case, tr)
     _check_trace(case, tr)
     i0, i1 = tr.insns
-    assert len(tr.injects) == RETRY_MAX and len(tr.rollbacks) == RETRY_MAX
-    assert [int(f["retry"]) for _, f, _ in tr.rollbacks] == list(range(RETRY_MAX))
-    assert i0.att == RETRY_MAX, f"insn0 attempts {i0.att + 1}"
+    assert len(tr.injects) == nfail and len(tr.drains) == nfail, (
+        f"{len(tr.injects)} injections, {len(tr.drains)} drains, expected {nfail}")
+    assert len(tr.rollbacks) == nfail
+    assert [int(f["retry"]) for _, f, _ in tr.rollbacks] == list(range(nfail))
+    assert [a for _, _, a in i0.issues] == list(range(retry_max)), i0.issues
+    assert i0.att == retry_max - 1, f"insn0 attempts {i0.att + 1}"
     assert not tr.traps and not tr.l1_traps
+    info("[inj_retry_ok] RETRY_MAX=%d: %d failures, attempt %d passed at cyc %d, "
+         "retired in order", retry_max, nfail, i0.att, i0.pass_cyc)
     _check_values(case, outs)
 
 
 @coralflow_test
 async def vme_ft_inj_trap_test(fixture):
-    """Persistent mismatch: RETRY_MAX rollbacks, then a trap at L1.
+    """Persistent mismatch: trap at L1 on the RETRY_MAX-th failure.
 
+    RETRY_MAX=3: attempts 0, 1, 2 all fail, the first two roll back, the
+    third drains and traps; no 4th attempt is ever issued. RETRY_MAX=0
+    (separate build): the first failure traps, nothing is reissued.
     trap_valid_o must carry insn0's rob_tag; insn0 never passes or retires.
-    +VME_FT_INJ_SITE=p1 +VME_FT_INJ_INSN=1 +VME_FT_INJ_ATT=4
+    +VME_FT_INJ_SITE=p1 +VME_FT_INJ_INSN=1 +VME_FT_INJ_ATT=max(RETRY_MAX,1)
     """
+    retry_max = _rtl_retry_max()
+    nfail = max(retry_max, 1)
     case = Case("inj_trap", "ov_pair_diff", 16, 16, 4, seed=71)
     tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
     _log_key_events(case, tr)
@@ -418,9 +445,19 @@ async def vme_ft_inj_trap_test(fixture):
     # instructions are dropped unretired
     assert not tr.insns and len(tr.flushed_insns) == 2, (tr.insns, tr.flushed_insns)
     i0 = tr.flushed_insns[0]
-    assert len(tr.rollbacks) == RETRY_MAX, f"{len(tr.rollbacks)} rollbacks"
-    assert len(tr.drains) == RETRY_MAX + 1
+    issued_att = sorted({a for i in tr.flushed_insns for _, _, a in i.issues})
+    info("[inj_trap] RETRY_MAX=%d: attempts issued %s, %d drains, %d rollbacks",
+         retry_max, issued_att, len(tr.drains), len(tr.rollbacks))
+    assert len(tr.injects) == nfail, f"{len(tr.injects)} injections"
+    assert [a for _, _, a in i0.issues] == list(range(nfail)), f"insn0 issues {i0.issues}"
+    assert issued_att == list(range(nfail)), f"attempts issued {issued_att}"
+    assert len(tr.drains) == nfail, f"{len(tr.drains)} drains, expected {nfail}"
+    assert len(tr.rollbacks) == nfail - 1, f"{len(tr.rollbacks)} rollbacks"
     assert len(tr.traps) == 1 and int(tr.traps[0][1]["tag"]) == i0.tag
+    last_iss = max(t for i in tr.flushed_insns for t, _, _ in i.issues)
+    # issue stops from the cycle after the failing compare (an issue on the
+    # very cycle of the last drain is accepted before the stop)
+    assert last_iss <= tr.drains[-1][0] < tr.traps[0][0], "issue after the last drain"
     assert len(tr.l1_traps) == 1, f"{len(tr.l1_traps)} L1 traps"
     l1 = tr.l1_traps[0][1]
     assert int(l1["rob_tag"]) == i0.tag, f"L1 rob_tag {l1['rob_tag']} != {i0.tag}"
@@ -569,8 +606,56 @@ async def vme_ft_inj_fp_replay_test(fixture):
         _check_trace(case, tr)
         assert len(tr.rollbacks) == 1
         _check_values(case, outs)
-    assert fflags & 0x14 == 0, f"spurious fflags 0x{fflags:x} after replay"
+    assert fflags == 0, f"spurious fflags 0x{fflags:x} after replay"
     info("[inj_fp_replay] 1 rollback, values 3.0e38, fflags=0x%x", fflags)
+
+
+@coralflow_test
+async def vme_ft_inj_trap_fe_test(fixture):
+    """Trap order: a younger frontend trap first, then the older VME one.
+
+    insn0 (vtmmu) fails every attempt and is retrying when a younger vector
+    instruction (illegal vwaddu.vx, reaches RvvFrontEnd after a divide) traps
+    in the frontend and is reported at L1 first. When insn0 then exhausts its
+    retries, its own trap must still reach L1 with its rob_tag (the
+    RetirementBuffer can only take the younger trap after insn0, so a lost
+    VME trap would leave both waiting for a flush forever), exactly once,
+    and the trap flush must follow.
+    +VME_FT_INJ_SITE=p1 +VME_FT_INJ_INSN=1 +VME_FT_INJ_ATT=max(RETRY_MAX,1)
+    """
+    retry_max = _rtl_retry_max()
+    nfail = max(retry_max, 1)
+    case = Case("inj_trap_fe", "ov_trap_fe", 16, 16, 4, seed=72)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          until="[VME_FT_FLUSH]")
+    _log_key_events(case, tr)
+    assert not tr.errors, "trace violations:\n  " + "\n  ".join(tr.errors[:20])
+    allins = tr.insns + tr.flushed_insns
+    assert len(allins) == 1, allins
+    i0 = allins[0]
+    fe = [(t, f, r) for t, f, r in tr.l1_traps if f["source"] == "frontend"]
+    vme = [(t, f, r) for t, f, r in tr.l1_traps if f["source"] == "vme_ft"]
+    info("[inj_trap_fe] insn0 tag=%d; L1 traps: %s", i0.tag,
+         "; ".join(r for _, _, r in tr.l1_traps))
+    assert len(fe) == 1, f"{len(fe)} frontend traps at L1"
+    assert int(fe[0][1]["rob_tag"]) != i0.tag
+    assert tr.drains and fe[0][0] > tr.drains[0][0], (
+        "the frontend trap came before insn0's first failure; not the retry window")
+    assert len(tr.traps) == 1 and int(tr.traps[0][1]["tag"]) == i0.tag
+    assert fe[0][0] < tr.traps[0][0], "frontend trap was not first"
+    assert len(tr.drains) == nfail and len(tr.rollbacks) == nfail - 1
+    assert len(vme) == 1, (
+        f"{len(vme)} VME traps at L1 (expected 1 with rob_tag {i0.tag}); "
+        f"VME_FT_TRAP at {tr.traps[0][0]}, flushes {len(tr.flushes)}")
+    assert int(vme[0][1]["rob_tag"]) == i0.tag
+    assert vme[0][1]["opcode"] == "1" and vme[0][1]["bits"] == "0x1ffffff"
+    assert vme[0][0] >= tr.traps[0][0]
+    assert len(tr.l1_traps) == 2, f"{len(tr.l1_traps)} L1 traps"
+    assert tr.flushes and tr.flushes[0][0] > vme[0][0], "no trap flush after the VME trap"
+    assert i0.retired == 0
+    info("[inj_trap_fe] frontend L1 trap rob_tag=%s at %d; insn0 VME_FT_TRAP at %d; "
+         "VME L1 trap rob_tag=%s at %d; flush at %d", fe[0][1]["rob_tag"], fe[0][0],
+         tr.traps[0][0], vme[0][1]["rob_tag"], vme[0][0], tr.flushes[0][0])
 
 
 if __name__ == "__main__":

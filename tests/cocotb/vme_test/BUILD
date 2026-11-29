@@ -506,15 +506,24 @@ VME_FT_INJ_CASES = [
         "+VME_FT_INJ_BLK=3",
         "+VME_FT_INJ_GRP=3",
     ]),
+    # RETRY_MAX=3 (04 §4.1, §5.2): two failures roll back, the 3rd attempt
+    # passes; three failures trap.
     ("retry_ok", "vme_ft_inj_retry_ok_test", [
         "+VME_FT_INJ_SITE=p1",
         "+VME_FT_INJ_INSN=1",
-        "+VME_FT_INJ_ATT=3",
+        "+VME_FT_INJ_ATT=2",
     ]),
     ("trap", "vme_ft_inj_trap_test", [
         "+VME_FT_INJ_SITE=p1",
         "+VME_FT_INJ_INSN=1",
-        "+VME_FT_INJ_ATT=4",
+        "+VME_FT_INJ_ATT=3",
+    ]),
+    # a younger frontend trap reaches L1 while insn0 is retrying; insn0's
+    # own trap must still follow with its rob_tag
+    ("trap_fe", "vme_ft_inj_trap_fe_test", [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_ATT=3",
     ]),
     ("young", "vme_ft_inj_young_test", [
         "+VME_FT_INJ_SITE=p1",
@@ -618,7 +627,7 @@ verilator_cocotb_model(
 [cocotb_test_suite(
     name = "zvt_ft_unit_" + suffix,
     simulators = ["verilator"],
-    testcases = [testcase],
+    testcases = testcase,
     testcases_vname = "",
     tests_kwargs = {
         "hdl_toplevel": "zvt_ft_unit_wrapper",
@@ -634,13 +643,18 @@ verilator_cocotb_model(
     },
     verilator_model = ":zvt_ft_unit_model",
 ) for suffix, testcase, args in [
-    ("flush", "zvt_ft_unit_flush_in_drain_test", [
+    ("flush", ["zvt_ft_unit_flush_in_drain_test"], [
         "+VME_FT_INJ_SITE=p1",
         "+VME_FT_INJ_INSN=1",
         "+VME_FT_INJ_BLK=3",
         "+VME_FT_INJ_GRP=3",
     ]),
-    ("backpressure", "zvt_ft_unit_backpressure_test", [
+    # internal rollback must keep the old record (backpressure) and an
+    # external flush must drop it (sweep): one simulation, run together
+    ("backpressure", [
+        "zvt_ft_unit_backpressure_test",
+        "zvt_ft_unit_flush_retire_sweep_test",
+    ], [
         "+VME_FT_INJ_SITE=p1",
         "+VME_FT_INJ_INSN=2",
     ]),
@@ -691,7 +705,7 @@ coralflow_test(
     test_args = VME_FT_TRACE_ARGS + [
         "+VME_FT_INJ_SITE=p1",
         "+VME_FT_INJ_INSN=1",
-        "+VME_FT_INJ_ATT=4",
+        "+VME_FT_INJ_ATT=3",
     ],
     testcases = ["vme_ft_inj_trap_test"],
     verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_rvvft_model",
@@ -699,4 +713,99 @@ coralflow_test(
         requirement("tqdm"),
         "@bazel_tools//tools/python/runfiles",
     ],
+)
+
+coralflow_test(
+    name = "vme_ft_inj_trap_fe_rvvft",
+    size = "large",
+    srcs = ["vme_ft_overlap_bench.py"],
+    data = [
+        ":check_commit_uniqueness.py",
+        ":vme_ft_overlap_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    targets = ["verilator"],
+    test_args = VME_FT_TRACE_ARGS + [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_ATT=3",
+    ],
+    testcases = ["vme_ft_inj_trap_fe_test"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_rvvft_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# VME_FT_RETRY_MAX=0 (04 §4.3: detect only): the first failure traps, no
+# attempt is reissued. Separate build.
+[coralflow_test(
+    name = "vme_ft_inj_" + suffix + "_max0",
+    size = "large",
+    srcs = ["vme_ft_overlap_bench.py"],
+    data = [
+        ":check_commit_uniqueness.py",
+        ":vme_ft_overlap_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    targets = ["verilator"],
+    test_args = VME_FT_TRACE_ARGS + [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_ATT=1",
+    ],
+    testcases = [testcase],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_max0_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+) for suffix, testcase in [
+    ("trap", "vme_ft_inj_trap_test"),
+]]
+
+# RvvCore's FT trap merge at module level (rvv_core_ft_trap_arb): every
+# order and same-cycle collision of frontend / RVV FT / VME FT traps,
+# directed and random, checked per cycle.
+verilator_cocotb_model(
+    name = "rvv_core_ft_trap_arb_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DRVV_FT_ON",
+    ],
+    hdl_toplevel = "rvv_core_ft_trap_arb_wrapper",
+    trace = False,
+    verilog_sources = [
+        "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+        ":rvv_core_ft_trap_arb_wrapper.sv",
+    ],
+    vlt_tpl = ":rvv_core_ft_trap_arb.vlt",
+    deps = [],
+)
+
+cocotb_test_suite(
+    name = "rvv_core_ft_trap_arb_test",
+    simulators = ["verilator"],
+    testcases = [
+        "trap_arb_directed_test",
+        "trap_arb_random_test",
+    ],
+    testcases_vname = "",
+    tests_kwargs = {
+        "hdl_toplevel": "rvv_core_ft_trap_arb_wrapper",
+        "waves": False,
+        "seed": "42",
+        "test_module": ["rvv_core_ft_trap_arb_test.py"],
+        "deps": [
+            "@bazel_tools//tools/python/runfiles",
+        ],
+        "size": "medium",
+    },
+    verilator_model = ":rvv_core_ft_trap_arb_model",
 )

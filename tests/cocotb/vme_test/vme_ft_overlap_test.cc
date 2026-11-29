@@ -20,6 +20,7 @@
 //   ov_pair_same    vtmmu mt0 (A0) ; vtmmu mt0 (A1)          same tile (RAW)
 //   ov_triple       vtmmu mt0 (A0) ; vtmmu mt4 (A1) ; vtmmu mt8 (A2)
 //   ov_fp_pair      vtfmm mt0 (A0) ; vtfmm mt4 (A1)          fp32, fflags
+//   ov_trap_fe      vtmmu mt0 (A0) ; divu ; illegal vector op  trap order
 //
 // Int8 rows: A0 at v8/v10/v12/v14, A1 at v24/v26/v28/v30, A2 at v0/v2/v4/v6
 // (8/KMAX row spacing), B at v16/v18/v20/v22. fp32: one row each, A0 v8,
@@ -45,6 +46,7 @@ volatile uint32_t ov_tm __attribute__((section(".data")))     = TE;
 volatile uint32_t ov_tn __attribute__((section(".data")))     = TE;
 volatile uint32_t ov_tk __attribute__((section(".data")))     = 4;
 volatile uint32_t ov_fflags __attribute__((section(".data"))) = 0;
+volatile uint32_t ov_fe_num __attribute__((section(".data")))  = 0xFFFFFFFFu;
 
 static inline uint32_t Tss(uint32_t tile, uint32_t row) { return (tile << 27) | row; }
 
@@ -208,6 +210,33 @@ __attribute__((used, retain)) void ov_fp_pair() {
   uint32_t fflags;
   asm volatile("frflags %0" : "=r"(fflags));
   ov_fflags = fflags;
+}
+
+// vwaddu.vx v3, v12, a1: the widened destination (EMUL=2 at e8/m1) must be
+// even, so v3 is reserved. Scalar decode lets it through (it only checks
+// vill, vstart and mstatus.MS); RvvFrontEnd's dynamic legality check traps.
+static constexpr uint32_t kIllegalVwadduVx = 0xC2C5E1D7u;
+
+// vtmmu mt0 (A0), then, about one divide later, a younger vector
+// instruction that the RVV frontend rejects. The divide result feeds the
+// illegal instruction's rs1, so it reaches the frontend only after the
+// divide (~32 cycles), while the matmul is in its rollback / retry window.
+// Nothing after the illegal instruction is reached: either trap flushes it.
+__attribute__((used, retain)) void ov_trap_fe() {
+  ConfigureTileMoves();
+  Preload(0, 0);
+  LoadInt(2);
+  register uint32_t num asm("a1") = ov_fe_num;
+  register uint32_t den asm("a2") = 3;
+  asm volatile(
+      ".word %1\n"
+      "divu a1, a1, a2\n"
+      ".word %2\n"
+      : "+r"(num)
+      : "i"(Mmu(0, 8)), "i"(kIllegalVwadduVx), "r"(den)
+      : "memory");
+  ConfigureTileMoves();
+  Readback(0, 0);
 }
 
 }  // extern "C"
