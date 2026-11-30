@@ -197,6 +197,7 @@ class CoreAxi(p: Parameters, coreModuleName: String) extends RawModule {
     core.io.software_irq    := software_irq_reg
     csr.io.halted           := core.io.halted
     csr.io.fault            := core.io.fault
+    csr.io.ft_cause         := core.io.ft_cause
     csr.io.coralnpu_csr     := core.io.csr.out
     core.io.csr.in.value(0) := csr.io.pcStart
     for (i <- 1 until p.csrInCount) {

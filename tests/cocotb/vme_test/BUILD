@@ -794,6 +794,7 @@ cocotb_test_suite(
     simulators = ["verilator"],
     testcases = [
         "trap_arb_directed_test",
+        "trap_arb_cause_test",
         "trap_arb_random_test",
     ],
     testcases_vname = "",
@@ -1068,6 +1069,55 @@ coralflow_test(
     targets = ["verilator", "vcs"],
     vcs_model = "//tests/cocotb:vme_core_mini_axi_ft_prod_vcs_model",
     verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_prod_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+# --- 06 M1: host-visible ft_cause (status word +0x8 bits 3:2) ---
+# Every vme_ft_overlap_bench run checks the host status word against the
+# first FT trap at L1. Two cases need their own build or plusargs:
+# a frontend trap alone on the production config (ft_cause stays 0), and an
+# RVV FT trap plus a VME FT trap in one task (the first cause is kept).
+coralflow_test(
+    name = "vme_ft_host_fe_trap",
+    size = "large",
+    srcs = ["vme_ft_overlap_bench.py"],
+    data = [
+        ":check_commit_uniqueness.py",
+        ":vme_ft_overlap_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    targets = ["verilator"],
+    test_args = VME_FT_TRACE_ARGS,
+    testcases = ["vme_ft_host_fe_trap_test"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_prod_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)
+
+coralflow_test(
+    name = "vme_ft_inj_two_traps_rvvft",
+    size = "large",
+    srcs = ["vme_ft_overlap_bench.py"],
+    data = [
+        ":check_commit_uniqueness.py",
+        ":vme_ft_overlap_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    targets = ["verilator"],
+    test_args = VME_FT_TRACE_ARGS + [
+        "+VME_FT_INJ_SITE=p1",
+        "+VME_FT_INJ_INSN=1",
+        "+VME_FT_INJ_ATT=3",
+        "+RVV_FT_INJ_N=1",
+        "+RVV_FT_INJ_PERSIST=1",
+    ],
+    testcases = ["vme_ft_inj_two_traps_test"],
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_rvvft_model",
     deps = [
         requirement("tqdm"),
         "@bazel_tools//tools/python/runfiles",

@@ -21,6 +21,7 @@
 //   ov_triple       vtmmu mt0 (A0) ; vtmmu mt4 (A1) ; vtmmu mt8 (A2)
 //   ov_fp_pair      vtfmm mt0 (A0) ; vtfmm mt4 (A1)          fp32, fflags
 //   ov_trap_fe      vtmmu mt0 (A0) ; divu ; illegal vector op  trap order
+//   ov_trap_rvv     vtmmu mt0 (A0) ; divu ; vadd.vx            two FT traps
 //
 // Int8 rows: A0 at v8/v10/v12/v14, A1 at v24/v26/v28/v30, A2 at v0/v2/v4/v6
 // (8/KMAX row spacing), B at v16/v18/v20/v22. fp32: one row each, A0 v8,
@@ -235,6 +236,31 @@ __attribute__((used, retain)) void ov_trap_fe() {
       : "+r"(num)
       : "i"(Mmu(0, 8)), "i"(kIllegalVwadduVx), "r"(den)
       : "memory");
+  ConfigureTileMoves();
+  Readback(0, 0);
+}
+
+// vadd.vx v1, v2, a1 (e8/m1 from LoadInt): one RVV ALU uop, so with
+// +RVV_FT_INJ_PERSIST every DMR comparison of it fails and RVV FT traps.
+static constexpr uint32_t kVaddVxV1V2A1 = 0x0225C0D7u;
+
+// Same shape as ov_trap_fe, with a legal younger RVV instruction instead of
+// the illegal one: with both VME and RVV injection on, the matmul (older)
+// and the vadd (younger) each raise their own FT trap before the flush, so
+// the host sees which one came first.
+__attribute__((used, retain)) void ov_trap_rvv() {
+  ConfigureTileMoves();
+  Preload(0, 0);
+  LoadInt(2);
+  register uint32_t num asm("a1") = ov_fe_num;
+  register uint32_t den asm("a2") = 3;
+  asm volatile(
+      ".word %1\n"
+      "divu a1, a1, a2\n"
+      ".word %2\n"
+      : "+r"(num)
+      : "i"(Mmu(0, 8)), "i"(kVaddVxV1V2A1), "r"(den)
+      : "v1", "memory");
   ConfigureTileMoves();
   Readback(0, 0);
 }

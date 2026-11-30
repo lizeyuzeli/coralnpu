@@ -109,6 +109,9 @@ class RvvCoreIO(p: Parameters) extends Bundle {
 
   // Async trap.
   val trap = Output(Valid(new RvvCompressedInstruction(p)))
+  // First uncorrectable FT error since core reset (0 none, 1 RVV retries
+  // exhausted, 2 VME retries exhausted, 3 VME RS parity), for the host.
+  val ft_cause = Output(UInt(2.W))
 
   // Csr Interface.
   val csr = new RvvCsrIO(p)

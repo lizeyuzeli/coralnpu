@@ -24,6 +24,11 @@ depend on how the merge is built:
              FT trap at or after the pulse.
   once       at most one VME report between two flushes; none on a flush
              cycle; a pulse on a flush cycle is dropped.
+  cause      cause_o is the FT cause of the trap sent this cycle: 1 for RVV
+             FT, 2/3 for VME (retries / RS parity, from the pulse's own
+             vme_rspar, also when the report is deferred), 0 otherwise.
+  sticky     ft_cause_o is the first nonzero cause_o since reset; flushes
+             and later traps do not change it, reset clears it.
 """
 
 import random
@@ -43,36 +48,55 @@ def info(msg):
 class Checker:
 
     def __init__(self):
-        self.pending = None      # (pulse cycle, tag) of an unreported VME pulse
+        self.pending = None      # (pulse cycle, tag, rspar) of an unreported VME pulse
         self.sent = False        # VME reported since the last flush
         self.cyc = 0
         self.log = []
         self.vme_reports = []
+        self.ft_cause = 0        # expected ft_cause_o (registered)
+        self.causes = []         # (cycle, cause) of every nonzero cause_o
+
+    def reset(self):
+        self.pending = None
+        self.sent = False
+        self.ft_cause = 0
 
     def step(self, i, o):
         """i: inputs of this cycle, o: outputs of this cycle."""
         c = self.cyc
         line = (f"cyc={c} flush={i['flush']} fe={i['fe']}/{i['fe_tag']} "
-                f"rvv={i['rvv']}/{i['rvv_tag']} vme={i['vme']}/{i['vme_tag']} -> "
-                f"trap_valid={o['valid']} rob_tag={o['tag']} src={SRC[o['src']]}")
+                f"rvv={i['rvv']}/{i['rvv_tag']} vme={i['vme']}/{i['vme_tag']}/r{i['vme_rspar']} -> "
+                f"trap_valid={o['valid']} rob_tag={o['tag']} src={SRC[o['src']]} "
+                f"cause={o['cause']} ft_cause={o['ft_cause']}")
         self.log.append(line)
         err = lambda m: (_ for _ in ()).throw(AssertionError(f"{m}\n  {line}"))
+        if o["ft_cause"] != self.ft_cause:
+            err(f"ft_cause {o['ft_cause']} != expected {self.ft_cause}")
         if i["vme"] and not i["flush"] and not self.sent and self.pending is None:
-            self.pending = (c, i["vme_tag"])
+            self.pending = (c, i["vme_tag"], i["vme_rspar"])
+        want_cause = 0
         want_valid = i["fe"] or i["rvv"] or (self.pending is not None and not i["flush"])
         if bool(o["valid"]) != bool(want_valid):
             err("trap_valid wrong")
         if i["rvv"]:
             if o["src"] != 2 or o["tag"] != i["rvv_tag"] or o["opcode"] != LOAD:
                 err("RVV FT trap must win")
+            want_cause = 1
         elif self.pending is not None and not i["flush"]:
             if o["src"] != 3 or o["tag"] != self.pending[1]:
                 err(f"VME trap (pulse at cyc {self.pending[0]}, tag {self.pending[1]}) not reported")
             if o["opcode"] != STORE or o["bits"] != (1 << 25) - 1:
                 err("VME sentinel wrong")
+            want_cause = 3 if self.pending[2] else 2
         elif i["fe"]:
             if o["src"] != 1 or o["tag"] != i["fe_tag"]:
                 err("frontend trap must pass")
+        if o["cause"] != want_cause:
+            err(f"cause {o['cause']} != expected {want_cause}")
+        if want_cause:
+            self.causes.append((c, want_cause))
+            if self.ft_cause == 0:
+                self.ft_cause = want_cause
         if o["src"] == 3:
             if self.sent or i["flush"]:
                 err("VME reported twice / on a flush")
@@ -87,7 +111,8 @@ class Checker:
 
 async def _setup(dut):
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
-    for n in ("flush", "fe_valid", "fe_tag", "rvv_valid", "rvv_tag", "vme_valid", "vme_tag"):
+    for n in ("flush", "fe_valid", "fe_tag", "rvv_valid", "rvv_tag", "vme_valid", "vme_tag",
+              "vme_rspar"):
         getattr(dut, n).value = 0
     dut.rstn.value = 0
     await ClockCycles(dut.clk, 3)
@@ -95,17 +120,24 @@ async def _setup(dut):
     dut.rstn.value = 1
 
 
-async def _cycle(dut, chk, flush=0, fe=0, fe_tag=0, rvv=0, rvv_tag=0, vme=0, vme_tag=0):
-    """Drive one cycle from a falling edge, check the outputs mid-cycle."""
+async def _cycle(dut, chk, flush=0, fe=0, fe_tag=0, rvv=0, rvv_tag=0, vme=0, vme_tag=0,
+                 vme_rspar=0):
+    """Drive one cycle from a falling edge, check the outputs mid-cycle.
+
+    vme_rspar is meaningful only with vme; it is driven on other cycles too,
+    so a deferred report that took the live input instead of its pulse's
+    flag would be caught.
+    """
     i = dict(flush=flush, fe=fe, fe_tag=fe_tag, rvv=rvv, rvv_tag=rvv_tag, vme=vme,
-             vme_tag=vme_tag)
+             vme_tag=vme_tag, vme_rspar=vme_rspar)
     dut.flush.value, dut.fe_valid.value, dut.fe_tag.value = flush, fe, fe_tag
     dut.rvv_valid.value, dut.rvv_tag.value = rvv, rvv_tag
-    dut.vme_valid.value, dut.vme_tag.value = vme, vme_tag
+    dut.vme_valid.value, dut.vme_tag.value, dut.vme_rspar.value = vme, vme_tag, vme_rspar
     await Timer(1, unit="ns")
     o = dict(valid=int(dut.trap_valid.value), tag=int(dut.trap_tag.value),
              src=int(dut.trap_src.value), opcode=int(dut.trap_opcode.value),
-             bits=int(dut.trap_bits.value))
+             bits=int(dut.trap_bits.value), cause=int(dut.trap_cause.value),
+             ft_cause=int(dut.ft_cause.value))
     chk.step(i, o)
     await FallingEdge(dut.clk)
     return o
@@ -114,6 +146,19 @@ async def _cycle(dut, chk, flush=0, fe=0, fe_tag=0, rvv=0, rvv_tag=0, vme=0, vme
 async def _idle(dut, chk, n=1):
     for _ in range(n):
         await _cycle(dut, chk)
+
+
+async def _reset(dut, chk):
+    """Core reset (async, from a falling edge); ft_cause must read 0 after."""
+    dut.rstn.value = 0
+    for n in ("flush", "fe_valid", "rvv_valid", "vme_valid", "vme_rspar"):
+        getattr(dut, n).value = 0
+    await Timer(1, unit="ns")
+    assert int(dut.ft_cause.value) == 0, "ft_cause not cleared by reset"
+    await ClockCycles(dut.clk, 2)
+    await FallingEdge(dut.clk)
+    dut.rstn.value = 1
+    chk.reset()
 
 
 @cocotb.test()
@@ -181,12 +226,61 @@ async def trap_arb_directed_test(dut):
 
 
 @cocotb.test()
+async def trap_arb_cause_test(dut):
+    """Cause codes travel with their own trap; the first one is held."""
+    await _setup(dut)
+    chk = Checker()
+
+    async def run(name, seq, want_causes, want_ft):
+        start = chk.cyc
+        for kw in seq:
+            await _cycle(dut, chk, **kw)
+        got = [(c - start, k) for c, k in chk.causes if c >= start]
+        info(f"{name}:")
+        for line in chk.log[start:]:
+            if "trap_valid=1" in line or "=1/" in line:
+                info("  " + line)
+        info(f"  -> causes {got}, ft_cause {int(dut.ft_cause.value)}")
+        assert got == want_causes, f"{name}: causes {got}, expected {want_causes}"
+        assert int(dut.ft_cause.value) == want_ft, f"{name}: ft_cause {int(dut.ft_cause.value)}"
+
+    # RVV FT wins the cycle; the VME retry trap goes next with cause 2,
+    # while the live vme_rspar input says 1
+    await run("RVV and VME (retries) same cycle",
+              [dict(rvv=1, rvv_tag=2, vme=1, vme_tag=4, vme_rspar=0),
+               dict(vme_rspar=1), dict(flush=1)],
+              [(0, 1), (1, 2)], 1)
+    await _reset(dut, chk)
+    # VME parity pulse held back 3 cycles, live input 0 meanwhile
+    await run("VME (RS parity) deferred 3 cycles by RVV FT",
+              [dict(rvv=1, rvv_tag=2, vme=1, vme_tag=4, vme_rspar=1),
+               dict(rvv=1, rvv_tag=3), dict(rvv=1, rvv_tag=5), {}, dict(flush=1)],
+              [(0, 1), (1, 1), (2, 1), (3, 3)], 1)
+    await _reset(dut, chk)
+    await run("frontend trap only", [dict(fe=1, fe_tag=6), {}, dict(flush=1), {}], [], 0)
+    await run("then VME RS parity: first FT cause", [dict(vme=1, vme_tag=4, vme_rspar=1), {},
+                                                    dict(flush=1)], [(0, 3)], 3)
+    await run("then VME retries and RVV FT: no overwrite",
+              [dict(vme=1, vme_tag=5), {}, dict(flush=1), dict(rvv=1, rvv_tag=1), {},
+               dict(flush=1), {}], [(0, 2), (3, 1)], 3)
+    await _reset(dut, chk)
+    await run("after reset: VME retries", [dict(vme=1, vme_tag=7, vme_rspar=0), {}], [(0, 2)], 2)
+    await _reset(dut, chk)
+    await run("pulse on a flush cycle is dropped with its cause",
+              [dict(flush=1, vme=1, vme_tag=4, vme_rspar=1), {}, {}], [], 0)
+    info("cause: all checks passed")
+
+
+@cocotb.test()
 async def trap_arb_random_test(dut):
     await _setup(dut)
     rng = random.Random(int(cocotb.plusargs.get("ARB_SEED", 7)))
     chk = Checker()
-    pulses = reports_fe = reports_rvv = 0
+    pulses = reports_fe = reports_rvv = resets = 0
     for epoch in range(4000):
+        if epoch % 400 == 399:
+            await _reset(dut, chk)
+            resets += 1
         # one flush epoch: 1..40 cycles; at most one VME pulse (zvt_ft waits
         # for the flush after it), RVV FT and frontend traps at random
         n = rng.randint(1, 40)
@@ -194,6 +288,7 @@ async def trap_arb_random_test(dut):
         flush_at = n - 1 if rng.random() < 0.9 else -1
         for k in range(n):
             kw = {}
+            kw.update(vme_rspar=rng.randrange(2))
             if k == vme_at:
                 kw.update(vme=1, vme_tag=rng.randrange(16))
                 pulses += 1
@@ -206,6 +301,8 @@ async def trap_arb_random_test(dut):
             o = await _cycle(dut, chk, **kw)
             reports_fe += o["src"] == 1
             reports_rvv += o["src"] == 2
+    by_cause = {k: sum(1 for _, c in chk.causes if c == k) for k in (1, 2, 3)}
     info(f"random: {chk.cyc} cycles, {pulses} VME pulses, {len(chk.vme_reports)} VME "
-         f"reports, {reports_rvv} RVV FT, {reports_fe} frontend; all checks passed")
+         f"reports, {reports_rvv} RVV FT, {reports_fe} frontend, causes {by_cause}, "
+         f"{resets} resets; all checks passed")
     assert len(chk.vme_reports) > 1000

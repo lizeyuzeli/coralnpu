@@ -1504,6 +1504,29 @@ coralflow_test(
     ],
 )
 
+# 06 M1: the same fault as rvv_arithmetic_ft_trap_cocotb_test, checked from
+# the host: status word +0x8 bits 3:2 read 1 (RVV retries exhausted) after
+# the trap, 0 after the host's core reset, then a normal run.
+coralflow_test(
+    name = "rvv_ft_cause_host_test",
+    size = "large",
+    srcs = ["rvv_ft_cause_host_test.py"],
+    data = [
+        "//tests/cocotb/rvv/arithmetics:rvv_arith_tests",
+    ],
+    test_args = [
+        "+RVV_FT_INJ_N=5",
+        "+RVV_FT_INJ_PERSIST=1",
+    ],
+    targets = ["verilator"],
+    testcases = ["rvv_ft_cause_host_test"],
+    verilator_model = ":rvv_core_mini_axi_ft_model",
+    deps = [
+        "@bazel_tools//tools/python/runfiles",
+        requirement("tqdm"),
+    ],
+)
+
 # FT-on variants of the other RVV suites (architectural invisibility).
 coralflow_test(
     name = "rvv_load_store_ft_test",

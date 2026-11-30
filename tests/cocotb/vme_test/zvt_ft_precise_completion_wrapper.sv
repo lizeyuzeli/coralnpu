@@ -313,7 +313,8 @@ module zvt_ft_precise_completion_wrapper (
     .busy_o(),
     .ft_mismatch_o(ft_mismatch_o),
     .ft_trap_o(ft_trap_o),
-    .ft_trap_tag_o(ft_trap_tag_o)
+    .ft_trap_tag_o(ft_trap_tag_o),
+    .ft_trap_rspar_o()
   );
 `else
   // If FT is not enabled, tie off outputs

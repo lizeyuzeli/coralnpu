@@ -108,7 +108,10 @@ module zvt_ft #(
   input  logic [`ROB_TAG_WIDTH-1:0] rs_par_tag_i,
 `endif
   output logic                      ft_trap_o,      // one-cycle pulse
-  output logic [`ROB_TAG_WIDTH-1:0] ft_trap_tag_o
+  output logic [`ROB_TAG_WIDTH-1:0] ft_trap_tag_o,
+  // Cause of ft_trap_o, valid with it: 1 = RS payload parity, 0 = retries
+  // exhausted. Feeds the host-visible ft_cause (RvvCore).
+  output logic                      ft_trap_rspar_o
 );
 
   localparam int NB  = `NUM_BLK;
@@ -474,6 +477,7 @@ module zvt_ft #(
       rollback_o <= 1'b0;
       ft_trap_o  <= 1'b0;
       ft_trap_tag_o <= '0;
+      ft_trap_rspar_o <= 1'b0;
     end else if (flush) begin
       state      <= FT_IDLE;
       drain_cnt  <= '0;
@@ -488,6 +492,7 @@ module zvt_ft #(
         state         <= FT_TRAP;
         ft_trap_o     <= 1'b1;
         ft_trap_tag_o <= rs_par_tag_i;
+        ft_trap_rspar_o <= 1'b1;
       end else
     `endif
       case (state)
@@ -510,6 +515,7 @@ module zvt_ft #(
               state         <= FT_TRAP;
               ft_trap_o     <= 1'b1;
               ft_trap_tag_o <= s_tag[h];
+              ft_trap_rspar_o <= 1'b0;
             end
           end
         end

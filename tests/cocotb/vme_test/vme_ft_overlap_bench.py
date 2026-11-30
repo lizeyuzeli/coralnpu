@@ -27,6 +27,11 @@ the RTL trace (+VME_FT_TRACE), runs, and then checks two things:
 Each case's trace slice is copied to TEST_UNDECLARED_OUTPUTS_DIR/<case>.log;
 the same lines are in test.log.
 
+After every run the host status word (CSR +0x8, read over AXI like any
+host would) is checked: ft_cause (bits 3:2) must be the cause of the first
+FT trap at L1 in the trace (`cause=` of [VME_FT_L1_TRAP]), 0 if there was
+none. [HOST_STATUS] lines are appended to the case log.
+
 Which faults are injected is fixed per Bazel target by plusargs, so each
 injection target runs exactly one of the cases below.
 """
@@ -37,6 +42,7 @@ import shutil
 
 import cocotb
 from cocotb.triggers import ClockCycles
+from cocotb.utils import get_sim_time
 import numpy as np
 from bazel_tools.tools.python.runfiles import runfiles
 from coralnpu_test_utils.coralflow.runner import coralflow_main, coralflow_test
@@ -51,14 +57,17 @@ TRACE = "vme_ft_trace.log"  # must match +VME_FT_TRACE in BUILD
 RAW_GAP = 6
 _SYMBOLS = ["ov_a", "ov_b", "ov_c_init", "ov_out", "ov_tm", "ov_tn", "ov_tk",
             "ov_fflags", "ov_impl", "ov_pair_diff", "ov_pair_same", "ov_triple",
-            "ov_fp_pair", "ov_trap_fe"]
+            "ov_fp_pair", "ov_trap_fe", "ov_trap_rvv"]
 _TILES = {
     "ov_pair_diff": (0, 4),
     "ov_pair_same": (0, 0),
     "ov_triple": (0, 4, 8),
     "ov_fp_pair": (0, 4),
     "ov_trap_fe": (0,),
+    "ov_trap_rvv": (0,),
 }
+CSR_STATUS = 0x8  # host status word: [0] halted, [1] fault, [3:2] ft_cause
+FT_CAUSE = {0: "none", 1: "rvv_retry", 2: "vme_retry", 3: "vme_rspar"}
 
 
 def _rtl_retry_max():
@@ -145,6 +154,58 @@ class Case:
         return outs
 
 
+def _case_log(case, line):
+    out_dir = os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR")
+    if out_dir:
+        with open(os.path.join(out_dir, f"{case.name}.log"), "a") as fh:
+            fh.write(line + "\n")
+
+
+async def _host_status(fixture, case, what):
+    """Read the status word over the host AXI port (0x30008)."""
+    core = fixture.core_mini_axi
+    raw = await core.read_csr(CSR_STATUS)
+    v = int(np.asarray(raw, dtype=np.uint8).view(np.uint32)[0])
+    st = dict(raw=v, halted=v & 1, fault=(v >> 1) & 1, ft_cause=(v >> 2) & 3)
+    line = (f"[HOST_STATUS] {get_sim_time('ns'):.1f}ns {what}: 0x{core.csr_base_addr + CSR_STATUS:x}"
+            f"=0x{v:08x} halted={st['halted']} fault={st['fault']} ft_cause={st['ft_cause']}"
+            f"({FT_CAUSE[st['ft_cause']]}) io_halted={int(core.dut.io_halted.value)}"
+            f" io_fault={int(core.dut.io_fault.value)}")
+    info("[%s] %s", case.name, line)
+    _case_log(case, line)
+    return st
+
+
+def _first_ft_cause(tr):
+    """Cause of the first FT trap reported at L1 (0: none)."""
+    for _, f, _ in tr.l1_traps:
+        if int(f["cause"]):
+            return int(f["cause"])
+    return 0
+
+
+async def _host_stuck_reset_rerun(fixture, case, want):
+    """After an FT trap: still readable later, cleared by the host's core
+    reset (CSR +0x0 bit 0), and the next task runs normally."""
+    core = fixture.core_mini_axi
+    await ClockCycles(core.dut.io_aclk, 2000)
+    st = await _host_status(fixture, case, "2000 cycles after the trap")
+    assert st["ft_cause"] == want, st
+    stuck = not st["halted"]
+    # the host starts every task with this reset (execute_from: 1, then 0)
+    await core.write_word(core.csr_base_addr, 1)
+    await ClockCycles(core.dut.io_aclk, 10)
+    st = await _host_status(fixture, case, "core reset held")
+    assert st["raw"] == 0, st
+    # next task without reloading: no matmul, so nothing is injected
+    await fixture.write_word("ov_impl", 0)
+    await core.execute_from(fixture.entry_point)
+    await core.wait_for_halted(timeout_cycles=20000)
+    st = await _host_status(fixture, case, "next task (no matmul) halted")
+    assert st["halted"] == 1 and st["fault"] == 0 and st["ft_cause"] == 0, st
+    return stuck
+
+
 async def _run(fixture, case, timeout=300000, wait_halt=True, dut=None,
                until="[VME_FT_L1_TRAP]"):
     """Reset, load, run one case; return (trace, outputs, fflags)."""
@@ -189,6 +250,12 @@ async def _run(fixture, case, timeout=300000, wait_halt=True, dut=None,
             fh.writelines(lines)
     tr = CHK.Trace(lines)
     info("[%s] trace summary:\n%s", case.name, tr.summary())
+    tr.host = await _host_status(fixture, case, "after the run")
+    want = _first_ft_cause(tr)
+    assert tr.host["ft_cause"] == want, (
+        f"host ft_cause {tr.host['ft_cause']} != first L1 FT cause {want}")
+    if wait_halt:
+        assert tr.host["halted"] == 1, tr.host
     outs, fflags = {}, None
     if wait_halt:
         raw = await fixture.read("ov_out", 3 * TE * TE * 4)
@@ -424,6 +491,8 @@ async def vme_ft_inj_retry_ok_test(fixture):
     info("[inj_retry_ok] RETRY_MAX=%d: %d failures, attempt %d passed at cyc %d, "
          "retired in order", retry_max, nfail, i0.att, i0.pass_cyc)
     _check_values(case, outs)
+    # corrected by replay: nothing for the host to see
+    assert tr.host["ft_cause"] == 0 and tr.host["fault"] == 0, tr.host
 
 
 @coralflow_test
@@ -468,6 +537,10 @@ async def vme_ft_inj_trap_test(fixture):
     assert tr.flushes and tr.flushes[0][0] > tr.l1_traps[0][0], "no trap flush after the L1 trap"
     info("[inj_trap] trap at L1: %s", tr.l1_traps[0][2])
     info("[inj_trap] then trap flush: %s", tr.flushes[0][2])
+    assert int(l1["cause"]) == 2 and tr.host["ft_cause"] == 2, (l1, tr.host)
+    stuck = await _host_stuck_reset_rerun(fixture, case, 2)
+    info("[inj_trap] host ft_cause=2 (VME retries); handler %s; core reset cleared it, "
+         "next task ran", "stuck (not halted)" if stuck else "halted")
 
 
 @coralflow_test
@@ -650,6 +723,9 @@ async def vme_ft_inj_trap_fe_test(fixture):
         f"VME_FT_TRAP at {tr.traps[0][0]}, flushes {len(tr.flushes)}")
     assert int(vme[0][1]["rob_tag"]) == i0.tag
     assert vme[0][1]["opcode"] == "1" and vme[0][1]["bits"] == "0x1ffffff"
+    # the frontend trap carries no FT cause; the VME one sets it
+    assert int(fe[0][1]["cause"]) == 0 and int(vme[0][1]["cause"]) == 2
+    assert tr.host["ft_cause"] == 2, tr.host
     assert vme[0][0] >= tr.traps[0][0]
     assert len(tr.l1_traps) == 2, f"{len(tr.l1_traps)} L1 traps"
     assert tr.flushes and tr.flushes[0][0] > vme[0][0], "no trap flush after the VME trap"
@@ -742,6 +818,53 @@ async def vme_ft_inj_rs_par_test(fixture):
     _no_trace_of(tr, tag, "the corrupted instruction")
     info("[%s] stored-payload flip of tag %d caught at its first read (g0p0, att 0): "
          "%s", case.name, tag, tr.rspar[0][2])
+    assert [int(f["cause"]) for _, f, _ in tr.l1_traps] == [3], tr.l1_traps
+    assert tr.host["ft_cause"] == 3, tr.host
+    stuck = await _host_stuck_reset_rerun(fixture, case, 3)
+    info("[%s] host ft_cause=3 (VME RS parity); handler %s; core reset cleared it, "
+         "next task ran", case.name, "stuck (not halted)" if stuck else "halted")
+
+
+@coralflow_test
+async def vme_ft_host_fe_trap_test(fixture):
+    """A non-FT trap only: the host sees fault, and ft_cause stays 0.
+
+    ov_trap_fe without injection: the matmul passes, the illegal vector op
+    traps in RvvFrontEnd, the default handler reaches ebreak.
+    """
+    case = Case("host_fe_trap", "ov_trap_fe", 16, 16, 4, seed=72)
+    tr, _, _ = await _run(fixture, case, timeout=20000)
+    _log_key_events(case, tr)
+    assert [(f["source"], int(f["cause"])) for _, f, _ in tr.l1_traps] == [("frontend", 0)], (
+        tr.l1_traps)
+    assert tr.host["halted"] == 1 and tr.host["fault"] == 1 and tr.host["ft_cause"] == 0, tr.host
+    info("[host_fe_trap] frontend trap: halted=1 fault=1 ft_cause=0")
+
+
+@coralflow_test
+async def vme_ft_inj_two_traps_test(fixture):
+    """Two FT errors in one task: the first cause is kept.
+
+    ov_trap_rvv with the VME matmul failing every attempt (insn0, VME
+    retries) and RVV injection on every comparison, so the younger vadd.vx
+    exhausts its RVV retries too. Both traps reach L1 before the flush; the
+    host must read the cause of whichever reached L1 first.
+    +VME_FT_INJ_SITE=p1 +VME_FT_INJ_INSN=1 +VME_FT_INJ_ATT=3
+    +RVV_FT_INJ_N=1 +RVV_FT_INJ_PERSIST=1
+    """
+    case = Case("inj_two_traps", "ov_trap_rvv", 16, 16, 4, seed=73)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          until="[VME_FT_FLUSH]")
+    _log_key_events(case, tr)
+    ft = [(t, f["source"], int(f["cause"])) for t, f, _ in tr.l1_traps if int(f["cause"])]
+    info("[inj_two_traps] L1 FT traps (time, source, cause): %s", ft)
+    assert len(ft) == 2 and {c for _, _, c in ft} == {1, 2}, ft
+    first = ft[0][2]
+    assert tr.host["ft_cause"] == first, (tr.host, ft)
+    stuck = await _host_stuck_reset_rerun(fixture, case, first)
+    info("[inj_two_traps] first %s (cause %d), then %s (cause %d): host keeps %d; handler %s",
+         ft[0][1], ft[0][2], ft[1][1], ft[1][2], first,
+         "stuck (not halted)" if stuck else "halted")
 
 
 @coralflow_test

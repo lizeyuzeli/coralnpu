@@ -42,6 +42,7 @@ class CoreTlulCSR(p: Parameters, addrBits: Int = 12, extraIdBits: Int = 0) exten
     val bootAddr     = Input(UInt(p.fetchAddrBits.W))
     val halted       = Input(Bool())
     val fault        = Input(Bool())
+    val ft_cause     = Input(UInt(2.W))
     val coralnpu_csr = Input(new CsrOutIO(p))
     val debug        = Flipped(new DebugModuleIO(p))
   })
@@ -199,7 +200,9 @@ class CoreTlulCSR(p: Parameters, addrBits: Int = 12, extraIdBits: Int = 0) exten
   io.reset   := resetReg(0)
   io.cg      := resetReg(1)
   io.pcStart := Mux(bootAddrCapture, io.bootAddr, pcStartReg)
-  statusReg  := Cat(io.fault, io.halted)
+  // +0x8: bit 0 halted, bit 1 fault, bits 3:2 first uncorrectable FT error
+  // since core reset (0 none, 1 RVV retries, 2 VME retries, 3 VME RS parity).
+  statusReg  := Cat(io.ft_cause, io.fault, io.halted)
 
   // Register write logic.
   resetReg   := Mux(regWriteHit(0x0), regLaneData(0x0), resetReg)
@@ -342,6 +345,7 @@ class CoreTlulAxiCSR(p: Parameters, axiReadAddrDelay: Int = 0, axiReadDataDelay:
   csr.io.bootAddr     := io.bootAddr
   csr.io.halted       := io.halted
   csr.io.fault        := io.fault
+  csr.io.ft_cause     := 0.U // CSR-only harness, no core
   csr.io.coralnpu_csr := io.coralnpu_csr
   io.debug <> csr.io.debug
 }

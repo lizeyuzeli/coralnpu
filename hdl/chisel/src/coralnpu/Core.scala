@@ -34,6 +34,7 @@ class Core(p: Parameters, moduleName: String) extends Module with RequireAsyncRe
     val csr          = new CsrInOutIO(p)
     val halted       = Output(Bool())
     val fault        = Output(Bool())
+    val ft_cause     = Output(UInt(2.W))
     val wfi          = Output(Bool())
     val irq          = Input(Bool())
     val timer_irq    = Input(Bool())
@@ -61,6 +62,7 @@ class Core(p: Parameters, moduleName: String) extends Module with RequireAsyncRe
   io.tlul_lsu <> score.io.tlul_lsu
   io.halted             := score.io.halted
   io.fault              := score.io.fault
+  io.ft_cause           := rvvCore.map(_.io.ft_cause).getOrElse(0.U)
   io.wfi                := score.io.wfi
   score.io.irq          := io.irq
   score.io.timer_irq    := io.timer_irq

@@ -113,6 +113,11 @@ module RvvCore #(parameter N = 4,
   output logic trap_valid_o,
   output RVVInstruction trap_data_o,
 
+  // First uncorrectable FT error since reset, for the host status word:
+  // 0 none, 1 RVV retries exhausted, 2 VME retries exhausted, 3 VME RS
+  // payload parity. Held until the core is reset.
+  output logic [1:0] ft_cause_o,
+
   // VXSAT update from backend (fixes C3 bug: previously dead-end wires)
   output logic                            wr_vxsat_valid_o,
   output logic    [`VCSR_VXSAT_WIDTH-1:0] wr_vxsat_o,
@@ -147,7 +152,9 @@ module RvvCore #(parameter N = 4,
   RVVInstruction ft_trap_data;
   logic                      vme_trap_valid;
   logic [`ROB_TAG_WIDTH-1:0] vme_trap_tag;
+  logic                      vme_trap_rspar;
   logic [1:0]                trap_src;
+  logic [1:0]                trap_cause;
 `ifndef RVV_FT_ON
   assign ft_trap_valid = 1'b0;
   assign ft_trap_data  = '0;
@@ -155,6 +162,7 @@ module RvvCore #(parameter N = 4,
 `ifndef VME_FT_ON
   assign vme_trap_valid = 1'b0;
   assign vme_trap_tag   = '0;
+  assign vme_trap_rspar = 1'b0;
 `endif
   rvv_core_ft_trap_arb u_ft_trap_arb (
     .clk          (clk),
@@ -166,9 +174,12 @@ module RvvCore #(parameter N = 4,
     .rvv_data_i   (ft_trap_data),
     .vme_valid_i  (vme_trap_valid),
     .vme_tag_i    (vme_trap_tag),
+    .vme_rspar_i  (vme_trap_rspar),
     .trap_valid_o (trap_valid_o),
     .trap_data_o  (trap_data_o),
-    .src_o        (trap_src)
+    .src_o        (trap_src),
+    .cause_o      (trap_cause),
+    .ft_cause_o   (ft_cause_o)
   );
 `ifndef SYNTHESIS
 `ifdef VME_FT_ON
@@ -186,8 +197,8 @@ module RvvCore #(parameter N = 4,
         2'd3:    src = "vme_ft";
         default: src = "frontend";
       endcase
-      line = $sformatf("[VME_FT_L1_TRAP] %0t trap_valid_o=1 rob_tag=%0d opcode=%0d bits=0x%07h source=%s",
-                       $time, trap_data_o.rob_tag, trap_data_o.opcode, trap_data_o.bits, src);
+      line = $sformatf("[VME_FT_L1_TRAP] %0t trap_valid_o=1 rob_tag=%0d opcode=%0d bits=0x%07h source=%s cause=%0d",
+                       $time, trap_data_o.rob_tag, trap_data_o.opcode, trap_data_o.bits, src, trap_cause);
       $display("%s", line);
       if (vme_l1_fd != 0) begin
         $fdisplay(vme_l1_fd, "%s", line);
@@ -197,6 +208,8 @@ module RvvCore #(parameter N = 4,
   end
 `endif
 `endif
+`else
+  assign ft_cause_o = 2'd0;
 `endif
   logic [N-1:0] frontend_cmd_valid;
   RVVCmd [N-1:0] frontend_cmd_data;
@@ -427,6 +440,7 @@ module RvvCore #(parameter N = 4,
 `ifdef VME_FT_ON
       .vme_ft_trap_valid_o(vme_trap_valid),
       .vme_ft_trap_rob_tag_o(vme_trap_tag),
+      .vme_ft_trap_rspar_o(vme_trap_rspar),
 `endif
       .rvv_idle(rvv_backend_idle),
       .rd_rob2rt_o(rd_rob2rt_o)
@@ -477,6 +491,12 @@ endmodule
 // trap waits for the VME instruction, which never retires without its own
 // trap. A VME trap is sent at most once until the next flush; a pulse on
 // the flush cycle belongs to flushed work and is dropped.
+//
+// cause_o is the FT cause of the trap sent this cycle (0 for a frontend
+// trap or none): 1 RVV FT, 2 VME retries exhausted, 3 VME RS parity. A
+// deferred VME trap keeps its own cause with its tag. ft_cause_o holds the
+// first nonzero cause_o for the host status word; a later trap or a flush
+// does not change it, only reset clears it.
 module rvv_core_ft_trap_arb (
   input  logic                      clk,
   input  logic                      rstn,
@@ -487,12 +507,17 @@ module rvv_core_ft_trap_arb (
   input  RVVInstruction             rvv_data_i,
   input  logic                      vme_valid_i,
   input  logic [`ROB_TAG_WIDTH-1:0] vme_tag_i,
+  input  logic                      vme_rspar_i,   // with vme_valid_i: 1 = RS parity
   output logic                      trap_valid_o,
   output RVVInstruction             trap_data_o,
-  output logic [1:0]                src_o          // 0 none, 1 frontend, 2 rvv_ft, 3 vme_ft
+  output logic [1:0]                src_o,         // 0 none, 1 frontend, 2 rvv_ft, 3 vme_ft
+  output logic [1:0]                cause_o,       // 0 none/frontend, 1 rvv, 2 vme retry, 3 vme rspar
+  output logic [1:0]                ft_cause_o     // first nonzero cause_o since reset
 );
   logic                      vme_pend;   // pulse seen, not yet sent
   logic [`ROB_TAG_WIDTH-1:0] vme_pend_tag;
+  logic                      vme_pend_rspar;
+  logic                      vme_rspar;
   logic                      vme_sent;   // sent since the last flush
   logic                      vme_req, vme_go;
   logic [`ROB_TAG_WIDTH-1:0] vme_tag;
@@ -500,20 +525,23 @@ module rvv_core_ft_trap_arb (
 
   assign vme_req = (vme_valid_i || vme_pend) && !vme_sent && !flush;
   assign vme_go  = vme_req && !rvv_valid_i;
-  assign vme_tag = vme_pend ? vme_pend_tag : vme_tag_i;
+  assign vme_tag   = vme_pend ? vme_pend_tag   : vme_tag_i;
+  assign vme_rspar = vme_pend ? vme_pend_rspar : vme_rspar_i;
 
   always_ff @(posedge clk or negedge rstn) begin
     if (!rstn) begin
-      vme_pend     <= 1'b0;
-      vme_pend_tag <= '0;
-      vme_sent     <= 1'b0;
+      vme_pend       <= 1'b0;
+      vme_pend_tag   <= '0;
+      vme_pend_rspar <= 1'b0;
+      vme_sent       <= 1'b0;
     end else if (flush) begin
       vme_pend     <= 1'b0;
       vme_sent     <= 1'b0;
     end else begin
-      vme_pend     <= vme_req && !vme_go;
-      vme_pend_tag <= vme_tag;
-      vme_sent     <= vme_sent || vme_go;
+      vme_pend       <= vme_req && !vme_go;
+      vme_pend_tag   <= vme_tag;
+      vme_pend_rspar <= vme_rspar;
+      vme_sent       <= vme_sent || vme_go;
     end
   end
 
@@ -531,6 +559,15 @@ module rvv_core_ft_trap_arb (
   assign trap_data_o  = rvv_valid_i ? rvv_data_i :
                         vme_go      ? vme_data   : fe_data_i;
   assign src_o        = rvv_valid_i ? 2'd2 : vme_go ? 2'd3 : fe_valid_i ? 2'd1 : 2'd0;
+  assign cause_o      = rvv_valid_i ? 2'd1 :
+                        vme_go      ? (vme_rspar ? 2'd3 : 2'd2) : 2'd0;
+
+  logic [1:0] ft_cause_q;
+  always_ff @(posedge clk or negedge rstn) begin
+    if (!rstn)                    ft_cause_q <= 2'd0;
+    else if (ft_cause_q == 2'd0)  ft_cause_q <= cause_o;
+  end
+  assign ft_cause_o = ft_cause_q;
 endmodule
 `endif
 

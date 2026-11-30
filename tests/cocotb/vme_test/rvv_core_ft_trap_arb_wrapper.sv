@@ -30,11 +30,14 @@ module rvv_core_ft_trap_arb_wrapper (
   input  logic [`ROB_TAG_WIDTH-1:0] rvv_tag,
   input  logic                      vme_valid,
   input  logic [`ROB_TAG_WIDTH-1:0] vme_tag,
+  input  logic                      vme_rspar,
   output logic                      trap_valid,
   output logic [`ROB_TAG_WIDTH-1:0] trap_tag,
   output logic [1:0]                trap_opcode,
   output logic [24:0]               trap_bits,
-  output logic [1:0]                trap_src
+  output logic [1:0]                trap_src,
+  output logic [1:0]                trap_cause,
+  output logic [1:0]                ft_cause
 );
   RVVInstruction fe_d, rvv_d, out_d;
   always_comb begin
@@ -58,9 +61,12 @@ module rvv_core_ft_trap_arb_wrapper (
     .rvv_data_i  (rvv_d),
     .vme_valid_i (vme_valid),
     .vme_tag_i   (vme_tag),
+    .vme_rspar_i (vme_rspar),
     .trap_valid_o(trap_valid),
     .trap_data_o (out_d),
-    .src_o       (trap_src)
+    .src_o       (trap_src),
+    .cause_o     (trap_cause),
+    .ft_cause_o  (ft_cause)
   );
   assign trap_tag    = out_d.rob_tag;
   assign trap_opcode = out_d.opcode;

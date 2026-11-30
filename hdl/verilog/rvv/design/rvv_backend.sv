@@ -87,6 +87,7 @@ module rvv_backend
 `ifdef VME_FT_ON
     vme_ft_trap_valid_o,
     vme_ft_trap_rob_tag_o,
+    vme_ft_trap_rspar_o,
 `endif
 
     rvv_idle
@@ -98,6 +99,7 @@ module rvv_backend
 `ifdef VME_FT_ON
     output  logic                                 vme_ft_trap_valid_o;
     output  logic [`ROB_TAG_WIDTH-1:0]            vme_ft_trap_rob_tag_o;
+    output  logic                                 vme_ft_trap_rspar_o;    // 1 = RS parity, 0 = retries
 `endif
 // global signal
     input   logic                                 clk;
@@ -857,6 +859,7 @@ module rvv_backend
     logic                   zvt_ft_rollback;
     logic                   vme_ft_trap;
     logic [`ROB_TAG_WIDTH-1:0] vme_ft_trap_tag;
+    logic                   vme_ft_trap_rspar;
 
     assign zvt_rs_pe_pop = &pop_zvt2rs;
 
@@ -1335,6 +1338,7 @@ module rvv_backend
       .ftRollback                   (zvt_ft_rollback),
       .vmeFtTrap                    (vme_ft_trap),
       .vmeFtTrapTag                 (vme_ft_trap_tag),
+      .vmeFtTrapRspar               (vme_ft_trap_rspar),
     `ifdef VME_FT_RSPAR_ON
       .ftRsWide                     (zvt_rs_wide),
       .ftRsParErr                   (zvt_rs_par_err),
@@ -1351,9 +1355,11 @@ module rvv_backend
     );
 
   `ifdef VME_FT_ON
-    // VME FT trap (retries exhausted), merged into trap_valid_o in RvvCore
+    // VME FT trap (retries exhausted or RS parity), merged into trap_valid_o
+    // in RvvCore
     assign vme_ft_trap_valid_o   = vme_ft_trap;
     assign vme_ft_trap_rob_tag_o = vme_ft_trap_tag;
+    assign vme_ft_trap_rspar_o   = vme_ft_trap_rspar;
   `endif
    `endif
 

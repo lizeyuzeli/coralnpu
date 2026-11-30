@@ -70,6 +70,7 @@ module zvt_ft_unit_wrapper (
   output logic                      ft_rollback_o,
   output logic                      ft_trap_o,
   output logic [`ROB_TAG_WIDTH-1:0] ft_trap_tag_o,
+  output logic                      ft_trap_rspar_o,
   output logic [4:0]                rs_count_o,
   output logic [4:0]                rs_off_o,
   output logic [3:0]                rtq_count_o,
@@ -293,6 +294,7 @@ module zvt_ft_unit_wrapper (
   VMERT_t       rt;
   logic         trap;
   logic [`ROB_TAG_WIDTH-1:0] trap_tag;
+  logic         trap_rspar;
   logic         busy;
 
   zvt zvt_inst (
@@ -304,7 +306,7 @@ module zvt_ft_unit_wrapper (
     .fpexpVld(fpexp_vld), .fpexp(fpexp), .fpexpRdy(1'b1),
     .vmeRtVld(rt_vld), .vmeRt(rt), .vmeRtRdy(vmeRtRdy_i),
     .ftRel(rel), .ftRollback(rollback),
-    .vmeFtTrap(trap), .vmeFtTrapTag(trap_tag),
+    .vmeFtTrap(trap), .vmeFtTrapTag(trap_tag), .vmeFtTrapRspar(trap_rspar),
 `ifdef VME_FT_RSPAR_ON
     .ftRsWide(rs_wide), .ftRsParErr(rs_par_err), .ftRsParBlk(rs_par_blk),
     .ftRsParTrap(rs_par_trap), .ftRsParTag(rs_par_tag),
@@ -328,6 +330,7 @@ module zvt_ft_unit_wrapper (
       ft_rollback_o  <= rollback;
       ft_trap_o      <= trap;
       ft_trap_tag_o  <= trap_tag;
+      ft_trap_rspar_o <= trap_rspar;
       rs_count_o     <= 5'(u_rs.entry_count);
       rs_off_o       <= 5'(u_rs.off);
       mt_wr_o        <= |zvt_inst.ft_mt_wen;

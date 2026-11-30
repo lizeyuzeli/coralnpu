@@ -31,6 +31,7 @@ module zvt (
   ftRollback,
   vmeFtTrap,
   vmeFtTrapTag,
+  vmeFtTrapRspar,
 `ifdef VME_FT_RSPAR_ON
   ftRsWide,
   ftRsParErr,
@@ -81,6 +82,8 @@ module zvt (
   // retries exhausted: one-cycle pulse with the failing instruction's rob_tag
   output logic                      vmeFtTrap;
   output logic [`ROB_TAG_WIDTH-1:0] vmeFtTrapTag;
+  // with vmeFtTrap: 1 = RS payload parity, 0 = retries exhausted
+  output logic                      vmeFtTrapRspar;
 `ifdef VME_FT_RSPAR_ON
   // RS payload parity (zvt_ft_rs, 04 §4.2 part 2). uopVld already has the
   // block applied (the RS's issue_go); the rest is for the trap and logs.
@@ -747,7 +750,8 @@ module zvt (
     .rs_par_tag_i   (ftRsParTag),
   `endif
     .ft_trap_o      (vmeFtTrap),
-    .ft_trap_tag_o  (vmeFtTrapTag)
+    .ft_trap_tag_o  (vmeFtTrapTag),
+    .ft_trap_rspar_o(vmeFtTrapRspar)
   );
 
 `ifdef VME_FT_RSPAR_ON

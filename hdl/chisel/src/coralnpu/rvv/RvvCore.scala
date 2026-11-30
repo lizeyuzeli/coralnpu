@@ -225,7 +225,8 @@ object GenerateCoreShimSource {
         |    output [${pcMsb}:0] trap_bits_pc,
         |    output [1:0] trap_bits_opcode,
         |    output [24:0] trap_bits_bits,
-        |    output [${robTagMsb}:0] trap_bits_rob_tag,""".stripMargin
+        |    output [${robTagMsb}:0] trap_bits_rob_tag,
+        |    output [1:0] ft_cause,""".stripMargin
 
     // Add vxsat and fflags backend update outputs
     moduleInterface += """
@@ -480,6 +481,7 @@ object GenerateCoreShimSource {
         |      .rd_rob2rt_o(rd_rob2rt_o),
         |      .trap_valid_o(trap_valid),
         |      .trap_data_o(trap_data),
+        |      .ft_cause_o(ft_cause),
         |      .wr_vxsat_valid_o(wr_vxsat_valid_o),
         |      .wr_vxsat_o(wr_vxsat_o),
         |      .wr_fflags_valid_o(wr_fflags_valid_o),
@@ -729,6 +731,7 @@ class RvvCoreWrapper(p: Parameters)
 
     val rd_rob2rt_o = Vec(p.rvvRetireLanes, new Rob2Rt(p))
     val trap        = Output(Valid(new RvvCompressedInstruction(p)))
+    val ft_cause    = Output(UInt(2.W))
 
     val vcsr_valid  = Output(Bool())
     val vcsr_vstart = Output(UInt(log2Ceil(p.rvvVlen).W))
@@ -1007,7 +1010,8 @@ class RvvCoreShim(p: Parameters) extends Module {
   rvvCoreWrapper.io.async_rd <> io.async_rd
   rvvCoreWrapper.io.async_frd <> io.async_frd
   rvvCoreWrapper.io.rd_rob2rt_o <> io.rd_rob2rt_o
-  io.trap := rvvCoreWrapper.io.trap
+  io.trap     := rvvCoreWrapper.io.trap
+  io.ft_cause := rvvCoreWrapper.io.ft_cause
 
   val vstart_valid = io.csr.vstart_write.valid || rvvCoreWrapper.io.vcsr_valid
   rvvCoreWrapper.io.vstart_valid := vstart_valid

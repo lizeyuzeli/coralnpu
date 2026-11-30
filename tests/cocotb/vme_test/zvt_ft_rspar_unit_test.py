@@ -120,7 +120,8 @@ class Run:
             if int(d.mt_wr_o.value):
                 self.mt_writes.append(self.cyc)
             if int(d.ft_trap_o.value):
-                self.traps.append((self.cyc, int(d.ft_trap_tag_o.value)))
+                self.traps.append((self.cyc, int(d.ft_trap_tag_o.value),
+                                   int(d.ft_trap_rspar_o.value)))
 
     def stop(self):
         self.task.cancel()
@@ -193,7 +194,9 @@ def _expect_trap(run, tr, tag, what):
     t = tr.traps[0][1]
     assert t["cause"] == "rspar", f"{what}: {tr.traps[0][2]}"
     assert int(t["tag"]) == tag, f"{what}: trap tag {t['tag']}, expected {tag}"
-    assert [tg for _, tg in run.traps] == [tag], f"{what}: ft_trap_o pulses {run.traps}"
+    assert [tg for _, tg, _ in run.traps] == [tag], f"{what}: ft_trap_o pulses {run.traps}"
+    # zvt_ft's cause flag (host ft_cause 3 vs 2) is set on this pulse
+    assert [rp for _, _, rp in run.traps] == [1], f"{what}: ft_trap_rspar_o {run.traps}"
     req = [c for c, f, _ in _rspar(tr) if f["trap_req"] == "1"]
     assert req and int(t["cyc"]) == req[0] + 1, f"{what}: request {req[:1]}, trap {t['cyc']}"
     return int(t["cyc"])
