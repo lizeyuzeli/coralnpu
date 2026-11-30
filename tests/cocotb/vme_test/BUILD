@@ -1042,3 +1042,34 @@ verilator_cocotb_model(
         "+VME_FT_INJ_GRP=3",
     ]),
 ]]
+
+# Official VME cases on the production FT config (no injection macros).
+coralflow_test(
+    name = "vme_test_ft_prod",
+    size = "large",
+    srcs = ["vme_test_bench.py"],
+    data = [
+        ":vme_altfmt_test",
+        ":vme_decode_test",
+        ":vme_load_store_test",
+        ":vme_matmul_test",
+        ":vme_mset_test",
+        ":vme_mset_vtmmu_sequence_test",
+        ":vme_mstatus_ms_test",
+        ":vme_mtwiden_test",
+        ":vme_rvvi_mtype_retire_test",
+        ":vme_rvvi_v0_writeback_test",
+        ":vme_transpose_test",
+        ":vme_vset_mtype_reset_test",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    shard_count = 4,
+    tags = ["manual"],
+    targets = ["verilator", "vcs"],
+    vcs_model = "//tests/cocotb:vme_core_mini_axi_ft_prod_vcs_model",
+    verilator_model = "//tests/cocotb:vme_core_mini_axi_ft_prod_model",
+    deps = [
+        requirement("tqdm"),
+        "@bazel_tools//tools/python/runfiles",
+    ],
+)

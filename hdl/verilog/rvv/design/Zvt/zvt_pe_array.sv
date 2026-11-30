@@ -316,6 +316,9 @@ module zvt_pe_array (
 `endif
 
 `ifdef VME_FT_ON
+  // Slot counter (driven below with vaInfo); declared here because the issue
+  // record reads it first.
+  logic [1:0] ftSlotCnt, ftSlotNext;
   // Issue record for zvt_ft, taken when block 0 accepts g0p0.
   assign ftIssG0   = cntEn && (cnt == 'b0) && !pass;
   assign ftIssSlot = ftSlotCnt;
@@ -360,7 +363,6 @@ module zvt_pe_array (
   // tell instructions apart once that changes.
   // The slot counter follows the RS order: +1 per issued instruction, and on
   // rollback it restarts at the oldest unchecked one, which is reissued first.
-  logic [1:0] ftSlotCnt, ftSlotNext;
   assign ftSlotNext = ftRollback      ? ftHeadSlot :
                       (cntEn && cntCr) ? ftSlotCnt + 2'd1 : ftSlotCnt;
   cdffr #(.T(logic[1:0])) regFtSlot (.q(ftSlotCnt), .clk(clk), .rst_n(rst_n), .e(1'b1), .c(flush), .d(ftSlotNext));

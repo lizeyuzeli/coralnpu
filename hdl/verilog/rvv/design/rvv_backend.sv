@@ -1300,7 +1300,10 @@ module rvv_backend
 
   `ifdef ZVT_ON
     // ZVT
+  `ifndef VME_FT_ON
+    // With VME_FT_ON, zvt_ft_rs drives uop_valid_rs2zvt directly.
     assign uop_valid_rs2zvt = ~fifo_almost_empty_rs2zvt;
+  `endif
     zvt vme
     (  
       .clk                          (clk),

@@ -1586,3 +1586,74 @@ coralflow_test(
         requirement("tqdm"),
     ],
 )
+
+# ---------------------------------------------------------------------------
+# Production FT config on VmeCoreMiniAxi: VME_FT_ON + VME_FT_RSPAR_ON +
+# RVV_FT_ON, no injection macros. vme_base_* runs the same suites on the
+# FT-off model as the baseline.
+# ---------------------------------------------------------------------------
+verilator_cocotb_model(
+    name = "vme_core_mini_axi_ft_prod_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DVME_FT_RSPAR_ON",
+        "-DRVV_FT_ON",
+    ],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    trace = False,
+    verilog_source = "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+    deps = ["//hdl/verilog:sram_backdoor"],
+)
+
+vcs_cocotb_model(
+    name = "vme_core_mini_axi_ft_prod_vcs_model",
+    build_args = VCS_BUILD_ARGS,
+    data = VCS_COMMON_DATA,
+    defines = dict(
+        VCS_DEFINES,
+        RVV_FT_ON = "",
+        VME_FT_ON = "",
+        VME_FT_RSPAR_ON = "",
+        ZVTBF16FMM_ON = "",
+        ZVTI16I32MM_ON = "",
+        ZVT_ON = "",
+    ),
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual", "rtl", "vcs"],
+    verilog_sources = ["//hdl/chisel/src/coralnpu:vme_core_mini_axi_cc_library_verilog"],
+)
+
+[coralflow_test(
+    name = "vme_" + cfg + "_" + suite,
+    size = "enormous",
+    srcs = [src],
+    data = [data],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    shard_count = shards,
+    tags = ["manual"],
+    targets = ["verilator"],
+    verilator_model = model,
+    deps = extra_deps + [
+        "@bazel_tools//tools/python/runfiles",
+        requirement("tqdm"),
+    ],
+) for cfg, model in [
+    ("base", ":vme_core_mini_axi_model"),
+    ("ftprod", ":vme_core_mini_axi_ft_prod_model"),
+] for suite, src, data, shards, extra_deps in [
+    ("arith", "rvv_arithmetic_cocotb_test.py", "//tests/cocotb/rvv/arithmetics:rvv_arith_tests", 8, []),
+    ("ldst", "rvv_load_store_test.py", "//tests/cocotb/rvv/load_store:rvv_load_store_tests", 8, ["//coralnpu_test_utils:rvv_type_util"]),
+    ("asm", "rvv_assembly_cocotb_test.py", "//tests/cocotb/rvv:rvv_assem_tests", 8, [
+        "//coralnpu_test_utils:core_mini_axi_sim_interface",
+        "//coralnpu_test_utils:dispatch_verifier",
+        "//coralnpu_test_utils:rvv_type_util",
+    ]),
+    ("mlops", "rvv_ml_ops_cocotb_test.py", "//tests/cocotb/rvv/ml_ops:rvv_mlop_tests", 5, [
+        "//sw/utils:metrics",
+        requirement("ml_dtypes"),
+    ]),
+]]
