@@ -1,0 +1,3 @@
+# DC runs (netlists, ddc, svf, reports, logs) and compiled SRAM checks stay local.
+runs/
+sram_check/work/

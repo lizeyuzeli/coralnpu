@@ -30,7 +30,121 @@ module Sram #(
   ///// SRAM Selection //////
   ///////////////////////////
 
-`ifdef USE_TSMC12FFC
+`ifdef USE_TSMC12_FT
+  ///////////////////////////
+  // Local TSMC12 SRAM (tsn12ffcllspsram_20131200_130b, ULVT single port)
+  ///////////////////////////
+  // RTSEL/WTSEL are the values the simulation models check for, so the
+  // models' pin checks stay on (no TSMC_NO_TESTPINS_DEFAULT_VALUE_CHECK).
+  // A logical 128-entry SRAM uses the low 128 rows of the 512 macro.
+  wire [127:0] nwmask;
+  genvar i_wmask;
+  generate
+    for (i_wmask = 0; i_wmask < 16; i_wmask = i_wmask + 1) begin : gen_wmask
+      assign nwmask[8*i_wmask+:8] = {8{~wmask[i_wmask]}};
+    end
+  endgenerate
+
+  if (NUM_ENTRIES == 4096) begin
+    TS1N12FFCLLULVTA4096X128M4SWBSHO u_sram (
+        .BIST(1'b0),
+        .SLP(1'b0),
+        .DSLP(1'b0),
+        .SD(1'b0),
+        .CLK(clock),
+        .CEB(~enable),
+        .WEB(~write),
+        .A(addr),
+        .D(wdata),
+        .BWEB(nwmask),
+        .CEBM(1'b0),
+        .WEBM(1'b0),
+        .AM(12'b0),
+        .DM(128'b0),
+        .BWEBM({128{1'b1}}),
+        .Q(rdata),
+        .PUDELAY(),
+        .RTSEL(2'b01),
+        .WTSEL(2'b00)
+    );
+  end else if (NUM_ENTRIES == 2048) begin
+    TS1N12FFCLLULVTA2048X128M4SWBSHO u_sram (
+        .BIST(1'b0),
+        .SLP(1'b0),
+        .DSLP(1'b0),
+        .SD(1'b0),
+        .CLK(clock),
+        .CEB(~enable),
+        .WEB(~write),
+        .A(addr),
+        .D(wdata),
+        .BWEB(nwmask),
+        .CEBM(1'b0),
+        .WEBM(1'b0),
+        .AM(11'b0),
+        .DM(128'b0),
+        .BWEBM({128{1'b1}}),
+        .Q(rdata),
+        .PUDELAY(),
+        .RTSEL(2'b01),
+        .WTSEL(2'b00)
+    );
+  end else if (NUM_ENTRIES == 512) begin
+    TS1N12FFCLLULVTA512X128M2SWBSHO u_sram (
+        .BIST(1'b0),
+        .SLP(1'b0),
+        .DSLP(1'b0),
+        .SD(1'b0),
+        .CLK(clock),
+        .CEB(~enable),
+        .WEB(~write),
+        .A(addr),
+        .D(wdata),
+        .BWEB(nwmask),
+        .CEBM(1'b0),
+        .WEBM(1'b0),
+        .AM(9'b0),
+        .DM(128'b0),
+        .BWEBM({128{1'b1}}),
+        .Q(rdata),
+        .PUDELAY(),
+        .RTSEL(2'b01),
+        .WTSEL(2'b01)
+    );
+  end else if (NUM_ENTRIES == 128) begin
+    wire [8:0] addr512 = {2'b00, addr};
+    TS1N12FFCLLULVTA512X128M2SWBSHO u_sram (
+        .BIST(1'b0),
+        .SLP(1'b0),
+        .DSLP(1'b0),
+        .SD(1'b0),
+        .CLK(clock),
+        .CEB(~enable),
+        .WEB(~write),
+        .A(addr512),
+        .D(wdata),
+        .BWEB(nwmask),
+        .CEBM(1'b0),
+        .WEBM(1'b0),
+        .AM(9'b0),
+        .DM(128'b0),
+        .BWEBM({128{1'b1}}),
+        .Q(rdata),
+        .PUDELAY(),
+        .RTSEL(2'b01),
+        .WTSEL(2'b01)
+    );
+  end else begin
+    initial begin
+      $error("Unsupported SRAM size for USE_TSMC12_FT: %d", NUM_ENTRIES);
+    end
+  end
+
+  reg rvalid_reg;
+  always @(posedge clock) rvalid_reg <= enable;
+  assign rvalid = rvalid_reg;
+
+`elsif USE_TSMC12FFC
   ///////////////////////////
   ///// TSMC12FFC SRAM //////
   ///////////////////////////

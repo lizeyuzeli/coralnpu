@@ -27,7 +27,15 @@ module ClockGate (
   ///////////////////////////
   /// ClockGate Selection ///
   ///////////////////////////
-`ifdef USE_TSMC12FFC
+`ifdef USE_TSMC12_FT
+  // Local TSMC12 library (tcbn12ffcllbwp6t16p96cpd_120a)
+  CKLNQD10BWP6T16P96CPD u_cg (
+      .TE(te),
+      .E (enable),
+      .CP(clk_i),
+      .Q (clk_o)
+  );
+`elsif USE_TSMC12FFC
   // TSMC12FFC Specific ClockGate
   CKLNQD10BWP6T20P96CPDLVT u_cg (
       .TE(te),
