@@ -41,8 +41,7 @@ module zvt_ft_precise_completion_wrapper (
 
   input  logic rollback_i,
 
-  output logic                      ft_trap_o,
-  output logic [`ROB_TAG_WIDTH-1:0] ft_trap_tag_o,
+  output logic                      ft_err_o,
   input  logic [`ROB_TAG_WIDTH-1:0] rob_tag_i,
 
   // Monitoring snapshots
@@ -304,7 +303,6 @@ module zvt_ft_precise_completion_wrapper (
     .ft_fpexp_rdy_i(ft_fpexp_rdy_i),
 
     .ft_pass_o(ft_pass_o),
-    .pass_tag_o(),
     .pass_pc_o(),
     .pass_tile_o(),
     .stop_o(),
@@ -312,9 +310,8 @@ module zvt_ft_precise_completion_wrapper (
     .head_slot_o(),
     .busy_o(),
     .ft_mismatch_o(ft_mismatch_o),
-    .ft_trap_o(ft_trap_o),
-    .ft_trap_tag_o(ft_trap_tag_o),
-    .ft_trap_rspar_o()
+    .ft_err_o(ft_err_o),
+    .ft_err_rspar_o()
   );
 `else
   // If FT is not enabled, tie off outputs
@@ -327,8 +324,7 @@ module zvt_ft_precise_completion_wrapper (
   assign ft_fpexp_o = '0;
   assign ft_pass_o = 1'b0;
   assign ft_mismatch_o = 1'b0;
-  assign ft_trap_o = 1'b0;
-  assign ft_trap_tag_o = '0;
+  assign ft_err_o = 1'b0;
 `endif
 
 endmodule

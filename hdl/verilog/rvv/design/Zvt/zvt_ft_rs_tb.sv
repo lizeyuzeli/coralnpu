@@ -6,14 +6,14 @@
 // is exercised by the vme_test runs, not here.
 //
 // With VME_FT_RSPAR_ON and VME_FT_INJECT_ON (05 M7) the same random run also
-// drives random rob_tags, the consumer's wide flag and storage faults: a
-// payload bit flipped as an entry is written (inj_push), and payload,
-// parity or tag-copy bits flipped in a stored entry (inj_flip, at a view
-// lane or relative to rptr). Each model entry carries its flips, so the
-// check covers that the parity follows its entry through compaction, wrap,
-// the offset, rollback and clear: issue_data, par_err per lane, par_blk,
-// par_trap, par_tag and issue_go every cycle. iss and misc_pop are never
-// driven while the view is blocked (that is the consumer's contract).
+// drives the consumer's wide flag and storage faults: a payload bit flipped
+// as an entry is written (inj_push), and payload or parity bits flipped in a
+// stored entry (inj_flip, at a view lane or relative to rptr). Each model
+// entry carries its flips, so the check covers that the parity follows its
+// entry through compaction, wrap, the offset, rollback and clear:
+// issue_data, par_err per lane, par_blk, par_trap and issue_go every cycle.
+// iss and misc_pop are never driven while the view is blocked (that is the
+// consumer's contract).
 // +inj_pct=<n> (default 2): percent of cycles with one flip; 0 checks that a
 // fault-free run never reports a parity error.
 //
@@ -44,13 +44,10 @@ module zvt_ft_rs_tb;
   payload_t [N-1:0]   issue_data;
   logic               iss, rel, misc_pop, rollback, clear;
 `ifdef VME_FT_RSPAR_ON
-  localparam TW   = 4;
   localparam NPAR = 2;   // 64-bit payload
-  logic [M-1:0][TW-1:0] datain_tag;
   logic                 wide;
   logic [N-1:0]         issue_go, par_err;
   logic                 par_blk, par_trap;
-  logic [TW-1:0]        par_tag;
 `endif
 `ifdef VME_FT_INJECT_ON
   logic [M-1:0]         inj_push;
@@ -58,7 +55,6 @@ module zvt_ft_rs_tb;
   logic [$clog2(DEPTH)-1:0] inj_lane;
   payload_t             inj_mask;
   logic [1:0]           inj_pmask;
-  logic [3:0]           inj_tmask;
 `endif
 
   zvt_ft_rs #(.T(payload_t), .M(M), .N(N), .DEPTH(DEPTH)) dut (.*);
@@ -69,12 +65,10 @@ module zvt_ft_rs_tb;
   payload_t q[$];
   int       off;
 `ifdef VME_FT_RSPAR_ON
-  // per entry, kept in step with q: its tag, and the flips applied to the
-  // stored payload, parity bits and tag copy
-  logic [TW-1:0] qt[$];
+  // per entry, kept in step with q: the flips applied to the stored payload
+  // and parity bits
   payload_t      qm[$];
   logic [1:0]    qp[$];
-  logic [TW-1:0] qtm[$];
   int n_inj_push, n_inj_flip, n_blk, n_trap, n_err_young;
   int unsigned inj_pct;
 
@@ -142,8 +136,6 @@ module zvt_ft_rs_tb;
       if (par_blk !== b) fail($sformatf("par_blk=%b exp %b", par_blk, b));
       if (par_trap !== (b && off == 0)) fail($sformatf("par_trap=%b", par_trap));
       if (issue_go !== (issue_vld & {N{!b}})) fail($sformatf("issue_go=%b", issue_go));
-      if (q.size() > off && par_tag !== (qt[off] ^ qtm[off]))
-        fail($sformatf("par_tag=%0d exp %0d", par_tag, qt[off] ^ qtm[off]));
       if (b) n_blk++;
       if (par_trap) n_trap++;
       if (!b && (|e)) n_err_young++;
@@ -155,7 +147,7 @@ module zvt_ft_rs_tb;
     if (clear) begin
       q.delete();
 `ifdef VME_FT_RSPAR_ON
-      qt.delete(); qm.delete(); qp.delete(); qtm.delete();
+      qm.delete(); qp.delete();
 `endif
       off = 0;
       n_clr++;
@@ -170,7 +162,6 @@ module zvt_ft_rs_tb;
       if (q.size() > k) begin
         qm[k]  ^= inj_mask;
         qp[k]  ^= inj_pmask;
-        qtm[k] ^= inj_tmask;
         n_inj_flip++;
       end
     end
@@ -179,17 +170,15 @@ module zvt_ft_rs_tb;
       if (push[k]) begin
         q.push_back(datain[k]); n_push++;
 `ifdef VME_FT_RSPAR_ON
-        qt.push_back(datain_tag[k]);
         qm.push_back(inj_push[k] ? inj_mask : '0);
         qp.push_back('0);
-        qtm.push_back('0);
         if (inj_push[k]) n_inj_push++;
 `endif
       end
     if (misc_pop) begin
       void'(q.pop_front());
 `ifdef VME_FT_RSPAR_ON
-      void'(qt.pop_front()); void'(qm.pop_front()); void'(qp.pop_front()); void'(qtm.pop_front());
+      void'(qm.pop_front()); void'(qp.pop_front());
 `endif
       n_misc++;
     end
@@ -197,7 +186,7 @@ module zvt_ft_rs_tb;
       repeat (N) begin
         void'(q.pop_front());
 `ifdef VME_FT_RSPAR_ON
-        void'(qt.pop_front()); void'(qm.pop_front()); void'(qp.pop_front()); void'(qtm.pop_front());
+        void'(qm.pop_front()); void'(qp.pop_front());
 `endif
       end
       off -= N;
@@ -226,12 +215,11 @@ module zvt_ft_rs_tb;
     push = '0; datain = '0;
     iss = 0; rel = 0; misc_pop = 0; rollback = 0; clear = 0;
 `ifdef VME_FT_RSPAR_ON
-    datain_tag = '0;
     wide = $urandom_range(0, 1);
 `endif
 `ifdef VME_FT_INJECT_ON
     inj_push = '0; inj_flip = 0; inj_head = 0; inj_lane = '0;
-    inj_mask = '0; inj_pmask = '0; inj_tmask = '0;
+    inj_mask = '0; inj_pmask = '0;
 `endif
 
     r = $urandom_range(0, 999);
@@ -253,14 +241,11 @@ module zvt_ft_rs_tb;
         while (push[slot]) slot = (slot + 1) % M;
         push[slot]   = 1;
         datain[slot] = {$urandom(), $urandom()};
-`ifdef VME_FT_RSPAR_ON
-        datain_tag[slot] = $urandom_range(0, 15);
-`endif
       end
     end
 `ifdef VME_FT_INJECT_ON
-    // one fault in inj_pct % of the cycles: a single bit of the payload, a
-    // parity bit or a tag-copy bit
+    // one fault in inj_pct % of the cycles: a single bit of the payload as it
+    // is written, or a payload / parity bit of a stored entry
     if ($urandom_range(0, 99) < inj_pct) begin
       int kind;
       kind = $urandom_range(0, 9);
@@ -270,10 +255,9 @@ module zvt_ft_rs_tb;
         inj_push[slot] = 1'b1;
       end else begin
         inj_mask = '0;
-        case (kind % 3)
+        case (kind % 2)
           0: inj_mask  = payload_t'(1) << $urandom_range(0, 63);
           1: inj_pmask = 2'(1) << $urandom_range(0, 1);
-          2: inj_tmask = 4'(1) << $urandom_range(0, 3);
         endcase
         inj_flip = 1'b1;
         inj_head = $urandom_range(0, 1);
@@ -313,11 +297,11 @@ module zvt_ft_rs_tb;
     {push, iss, rel, misc_pop, rollback, clear} = '0;
     datain = '0;
 `ifdef VME_FT_RSPAR_ON
-    datain_tag = '0; wide = 0;
+    wide = 0;
 `endif
 `ifdef VME_FT_INJECT_ON
     inj_push = '0; inj_flip = 0; inj_head = 0; inj_lane = '0;
-    inj_mask = '0; inj_pmask = '0; inj_tmask = '0;
+    inj_mask = '0; inj_pmask = '0;
 `endif
     rst_n = 0;
     repeat (3) @(posedge clk);

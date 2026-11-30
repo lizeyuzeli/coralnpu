@@ -119,9 +119,8 @@ class Run:
                 self.retires.append((self.cyc, int(d.rt_tag_o.value), int(d.rt_is_pe_o.value)))
             if int(d.mt_wr_o.value):
                 self.mt_writes.append(self.cyc)
-            if int(d.ft_trap_o.value):
-                self.traps.append((self.cyc, int(d.ft_trap_tag_o.value),
-                                   int(d.ft_trap_rspar_o.value)))
+            if int(d.ft_err_o.value):
+                self.traps.append((self.cyc, int(d.ft_err_rspar_o.value)))
 
     def stop(self):
         self.task.cancel()
@@ -188,16 +187,20 @@ def _rspar(tr):
     return [(int(f["cyc"]), f, raw) for _, f, raw in tr.rspar]
 
 
-def _expect_trap(run, tr, tag, what):
-    """Exactly one trap, RS cause, with this tag; returns its cyc."""
+def _expect_trap(run, tr, what):
+    """Exactly one RS-parity report; returns its cycle.
+
+    The report carries no rob_tag: parity detects, it cannot restore, and the
+    payload's own tag field is covered by the same parity. Attribution is
+    checked through the trace and through what never happened (the corrupted
+    entry never issued, committed, passed or retired).
+    """
     assert len(tr.traps) == 1, f"{what}: {len(tr.traps)} traps: {[r for _, _, r in tr.traps]}"
     t = tr.traps[0][1]
     assert t["cause"] == "rspar", f"{what}: {tr.traps[0][2]}"
-    assert int(t["tag"]) == tag, f"{what}: trap tag {t['tag']}, expected {tag}"
-    assert [tg for _, tg, _ in run.traps] == [tag], f"{what}: ft_trap_o pulses {run.traps}"
     # zvt_ft's cause flag (host ft_cause 3 vs 2) is set on this pulse
-    assert [rp for _, _, rp in run.traps] == [1], f"{what}: ft_trap_rspar_o {run.traps}"
-    req = [c for c, f, _ in _rspar(tr) if f["trap_req"] == "1"]
+    assert [rp for _, rp in run.traps] == [1], f"{what}: ft_err_rspar_o {run.traps}"
+    req = [c for c, f, _ in _rspar(tr) if f["err_req"] == "1"]
     assert req and int(t["cyc"]) == req[0] + 1, f"{what}: request {req[:1]}, trap {t['cyc']}"
     return int(t["cyc"])
 
@@ -277,7 +280,7 @@ async def rspar_unit_misc_read_test(dut):
     ev = _rspar(tr)
     assert ev[0][1]["read"] == "misc" and ev[0][1]["wide"] == "0", ev[0][2]
     assert int(ev[0][1]["lanes"], 2) == 0b0001 and int(ev[0][1]["off"]) == 0
-    _expect_trap(run, tr, 2, "misc")
+    _expect_trap(run, tr, "misc")
     assert not run.mt_writes, f"tile writes {run.mt_writes}"
     assert not run.retires, run.retires
     info(f"misc read blocked: {ev[0][2]}; trap tag 2, no write, no retire")
@@ -321,7 +324,7 @@ async def rspar_unit_decode_fields_test(dut):
         ev = _rspar(tr)
         assert ev, f"{name}: no RS parity event"
         assert int(ev[0][1]["lanes"], 2) == lanes, f"{name}: {ev[0][2]}"
-        _expect_trap(run, tr, 7, name)
+        _expect_trap(run, tr, name)
         _untouched(tr, 7, name)
         assert not run.mt_writes and not run.retires, (name, run.mt_writes, run.retires)
         info(f"{name}: {ev[0][2]} -> trap tag 7")
@@ -366,7 +369,7 @@ async def rspar_unit_adjacent_lanes_test(dut):
     assert [(t, pe) for _, t, pe in run.retires] == [(2, 0)], f"(a) retires {run.retires}"
     z_writes = [c for c in run.mt_writes if c < run.traps[0][0]]
     assert z_writes, "(a) Z wrote nothing"
-    trap_cyc = _expect_trap(run, tr, 3, "(a)")
+    trap_cyc = _expect_trap(run, tr, "(a)")
     first = _rspar(tr)[0]
     assert int(first[1]["lanes"], 2) == 0b0001 and first[1]["read"] == "g0p0", first[2]
     assert first[0] > int([f for _, k, f, _ in tr.events if k == "VME_RT_HANDSHAKE"][0]["cyc"]) - 3
@@ -391,14 +394,14 @@ async def rspar_unit_adjacent_lanes_test(dut):
     tr = run.trace()
     _log(tr, "(b)")
     ev = _rspar(tr)
-    assert int(ev[0][1]["off"]) == 4 and ev[0][1]["trap_req"] == "0", ev[0][2]
+    assert int(ev[0][1]["off"]) == 4 and ev[0][1]["err_req"] == "0", ev[0][2]
     assert int(ev[0][1]["lanes"], 2) == 0b1000 and ev[0][1]["wide"] == "1", ev[0][2]
     a = [i for i in tr.insns if i.tag == 4]
     assert a and a[0].pass_cyc is not None and len(a[0].committed) == 256, tr.summary()
     assert a[0].retired == 1 and (4, 1) in [(t, pe) for _, t, pe in run.retires]
     blocked = [s for s in run.samples if s[2] and not s[3]]
     assert blocked, "(b) B never blocked without a trap request"
-    trap_cyc = _expect_trap(run, tr, 5, "(b)")
+    trap_cyc = _expect_trap(run, tr, "(b)")
     assert trap_cyc > a[0].pass_cyc
     _untouched(tr, 5, "(b) B")
     info(f"(b) B blocked from cyc {ev[0][0]} (off=4, no request), A passed cyc "
@@ -443,7 +446,7 @@ async def rspar_unit_wrap_sparse_test(dut):
     assert all(len(ins[t].committed) == 256 and ins[t].retired == 1 for t in (2, 3))
     ev = _rspar(tr)
     assert int(ev[0][1]["lanes"], 2) == 0b1000, ev[0][2]
-    trap_cyc = _expect_trap(run, tr, 4, "wrap")
+    trap_cyc = _expect_trap(run, tr, "wrap")
     assert trap_cyc > ins[3].pass_cyc
     _untouched(tr, 4, "C")
     info(f"C in entries 9,10,11,0 (sparse push); blocked {ev[0][2]}; A, B retired; "
@@ -501,14 +504,15 @@ async def rspar_unit_flush_reuse_test(dut):
 
 @cocotb.test()
 async def rspar_unit_tag_test(dut):
-    """Faults in the rob_tag field, in the rob_tag copy and in a parity bit.
+    """Faults in the rob_tag field and in a parity bit.
 
-    (a) payload rob_tag bit 0 of A's uop0 (tag 6 -> 7): trap with 6, the copy.
-    (b) only the copy flipped (lane 0, while held): the payload is intact,
-        nothing fails, A passes and retires as tag 6 (the copy is not used).
-    (c) a stored parity bit of A's uop2 flipped: the payload is intact but
-        the entry fails; it is blocked and traps with tag 6 (a false alarm,
-        never a wrong result).
+    (a) payload rob_tag bit 0 of A's uop0 (tag 6 -> 7): the entry fails
+        parity at its first read, is never issued under either tag, and the
+        report does not name an instruction (the tag field is part of the
+        protected payload, there is no separate copy).
+    (b) a stored parity bit of A's uop2 flipped: the payload is intact but
+        the entry fails; it is blocked and reported (a false alarm, never a
+        wrong result).
     """
     if not _needs():
         return
@@ -518,36 +522,18 @@ async def rspar_unit_tag_test(dut):
     await run.reset()
     run.spec([(0, 16, 16)])
     await run.push(6, 0, inj_uop=1, field=F_TAG, bit=0)
-    await run.until(lambda: run.traps, what="(a) trap")
+    await run.until(lambda: run.traps, what="(a) report")
     await ClockCycles(dut.clk, 5)
     await run.flush()
     run.stop()
     tr = run.trace()
     ev = _rspar(tr)
-    assert int(ev[0][1]["lane0_tag"]) == 7 and int(ev[0][1]["tag_copy"]) == 6, ev[0][2]
-    _expect_trap(run, tr, 6, "(a)")
+    assert int(ev[0][1]["lane0_tag"]) == 7, ev[0][2]
+    _expect_trap(run, tr, "(a)")
     _untouched(tr, 6, "(a)")
     _untouched(tr, 7, "(a) payload tag")
-    info(f"(a) {ev[0][2]} -> trap tag 6")
+    info(f"(a) {ev[0][2]} -> reported, nothing issued")
     # (b)
-    run = Run(dut)
-    await run.reset()
-    run.spec([(0, 16, 16)])
-    dut.hold_i.value = 1
-    await run.push(6, 0)
-    await run.wait_idle_push()
-    await run.flip(0, tgt=T_TAGCOPY, bit=2)
-    await FallingEdge(dut.clk)
-    dut.hold_i.value = 0
-    await run.until(lambda: run.retires, what="(b) retire")
-    await ClockCycles(dut.clk, 5)
-    run.stop()
-    tr = run.trace()
-    assert not tr.rspar and not tr.traps and not run.traps
-    assert [(t, pe) for _, t, pe in run.retires] == [(6, 1)], run.retires
-    assert not tr.errors and len(tr.insns[0].committed) == 256
-    info("(b) copy flipped only: no parity event, A retired as tag 6")
-    # (c)
     run = Run(dut)
     await run.reset()
     run.spec([(0, 16, 16)])
@@ -557,16 +543,16 @@ async def rspar_unit_tag_test(dut):
     await run.flip(2, tgt=T_PARITY, bit=5)
     await FallingEdge(dut.clk)
     dut.hold_i.value = 0
-    await run.until(lambda: run.traps, what="(c) trap")
+    await run.until(lambda: run.traps, what="(b) report")
     await ClockCycles(dut.clk, 5)
     await run.flush()
     run.stop()
     tr = run.trace()
     ev = _rspar(tr)
     assert int(ev[0][1]["lanes"], 2) == 0b0100, ev[0][2]
-    _expect_trap(run, tr, 6, "(c)")
-    _untouched(tr, 6, "(c)")
-    info(f"(c) parity bit flipped: {ev[0][2]} -> trap tag 6")
+    _expect_trap(run, tr, "(b)")
+    _untouched(tr, 6, "(b)")
+    info(f"(b) parity bit flipped: {ev[0][2]} -> reported, nothing issued")
 
 
 @cocotb.test()
@@ -606,7 +592,7 @@ async def rspar_unit_replay_read_test(dut):
     assert ev[0][0] > int(tr.rollbacks[0][1]["cyc"]), "blocked before the rollback"
     assert ev[0][1]["read"] == "g0p0" and ev[0][1]["att"] == "1", ev[0][2]
     assert int(ev[0][1]["off"]) == 0 and int(ev[0][1]["lanes"], 2) == 0b0010
-    _expect_trap(run, tr, 3, "replay")
+    _expect_trap(run, tr, "replay")
     a = [i for i in tr.insns + tr.flushed_insns if i.tag == 3][0]
     assert [att for _, _, att in a.issues] == [0], f"A issues {a.issues}"
     assert all(v[1] == 0 for v in a.committed.values()), "commit from the replay"

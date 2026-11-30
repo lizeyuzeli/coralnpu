@@ -177,8 +177,12 @@ async def _host_status(fixture, case, what):
 
 
 def _first_ft_cause(tr):
-    """Cause of the first FT trap reported at L1 (0: none)."""
-    for _, f, _ in tr.l1_traps:
+    """Cause of the first FT error the RTL reported (0: none).
+
+    [VME_FT_ERR] is emitted by RvvCore once per confirmed error, in the order
+    the errors happen; the host-visible cause is the first of them.
+    """
+    for _, f, _ in tr.errs:
         if int(f["cause"]):
             return int(f["cause"])
     return 0
@@ -207,8 +211,13 @@ async def _host_stuck_reset_rerun(fixture, case, want):
 
 
 async def _run(fixture, case, timeout=300000, wait_halt=True, dut=None,
-               until="[VME_FT_L1_TRAP]"):
-    """Reset, load, run one case; return (trace, outputs, fflags)."""
+               until="[VME_FT_ERR]", until_count=1):
+    """Reset, load, run one case; return (trace, outputs, fflags).
+
+    `until` is the trace line that ends a run that is not expected to halt,
+    once it has appeared `until_count` times: an FT error report, or
+    something else (a flush, for a run that only needs to reach a trap).
+    """
     r = runfiles.Create()
     elf = r.Rlocation("coralnpu_hw/tests/cocotb/vme_test/vme_ft_overlap_test.elf")
     # reload = core reset, so the RTL's per-run counters (pass count, slot,
@@ -238,7 +247,7 @@ async def _run(fixture, case, timeout=300000, wait_halt=True, dut=None,
             await ClockCycles(core.dut.io_aclk, 200)
             with open(TRACE) as fh:
                 fh.seek(start)
-                if until in fh.read():
+                if fh.read().count(until) >= until_count:
                     break
         await ClockCycles(core.dut.io_aclk, 50)
     with open(TRACE) as fh:
@@ -497,12 +506,15 @@ async def vme_ft_inj_retry_ok_test(fixture):
 
 @coralflow_test
 async def vme_ft_inj_trap_test(fixture):
-    """Persistent mismatch: trap at L1 on the RETRY_MAX-th failure.
+    """Persistent mismatch: the RETRY_MAX-th failure is reported to the host.
 
-    RETRY_MAX=3: attempts 0, 1, 2 all fail, the first two roll back, the
-    third drains and traps; no 4th attempt is ever issued. RETRY_MAX=0
-    (separate build): the first failure traps, nothing is reissued.
-    trap_valid_o must carry insn0's rob_tag; insn0 never passes or retires.
+    RETRY_MAX=3: attempts 0, 1, 2 all fail, the first two roll back and the
+    third reports cause 2 (VME retries exhausted) to the status word; no 4th
+    attempt is ever issued. RETRY_MAX=0 (separate build): the first failure
+    reports, nothing is reissued.
+    The report is not a trap: the scalar core takes no exception, nothing is
+    flushed, and insn0 never passes or retires, so the core stays where it
+    was. The host reads the cause over AXI and resets.
     +VME_FT_INJ_SITE=p1 +VME_FT_INJ_INSN=1 +VME_FT_INJ_ATT=max(RETRY_MAX,1)
     """
     retry_max = _rtl_retry_max()
@@ -511,11 +523,11 @@ async def vme_ft_inj_trap_test(fixture):
     tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
     _log_key_events(case, tr)
     assert not tr.errors, "trace violations:\n  " + "\n  ".join(tr.errors[:20])
-    # the scalar core takes the trap and flushes the vector side: both PE
-    # instructions are dropped unretired
-    assert not tr.insns and len(tr.flushed_insns) == 2, (tr.insns, tr.flushed_insns)
-    i0 = tr.flushed_insns[0]
-    issued_att = sorted({a for i in tr.flushed_insns for _, _, a in i.issues})
+    # the failing instruction stops: nothing retires, nothing is flushed
+    assert not tr.flushes and not tr.l1_traps, (tr.flushes, tr.l1_traps)
+    assert len(tr.insns) == 2 and not tr.flushed_insns, (tr.insns, tr.flushed_insns)
+    i0 = tr.insns[0]
+    issued_att = sorted({a for i in tr.insns for _, _, a in i.issues})
     info("[inj_trap] RETRY_MAX=%d: attempts issued %s, %d drains, %d rollbacks",
          retry_max, issued_att, len(tr.drains), len(tr.rollbacks))
     assert len(tr.injects) == nfail, f"{len(tr.injects)} injections"
@@ -523,21 +535,17 @@ async def vme_ft_inj_trap_test(fixture):
     assert issued_att == list(range(nfail)), f"attempts issued {issued_att}"
     assert len(tr.drains) == nfail, f"{len(tr.drains)} drains, expected {nfail}"
     assert len(tr.rollbacks) == nfail - 1, f"{len(tr.rollbacks)} rollbacks"
-    assert len(tr.traps) == 1 and int(tr.traps[0][1]["tag"]) == i0.tag
-    last_iss = max(t for i in tr.flushed_insns for t, _, _ in i.issues)
+    # one report from zvt_ft, one from RvvCore for the host, both cause 2
+    assert len(tr.traps) == 1 and tr.traps[0][1]["cause"] == "retry", tr.traps
+    assert len(tr.errs) == 1 and int(tr.errs[0][1]["cause"]) == 2, tr.errs
+    last_iss = max(t for i in tr.insns for t, _, _ in i.issues)
     # issue stops from the cycle after the failing compare (an issue on the
     # very cycle of the last drain is accepted before the stop)
     assert last_iss <= tr.drains[-1][0] < tr.traps[0][0], "issue after the last drain"
-    assert len(tr.l1_traps) == 1, f"{len(tr.l1_traps)} L1 traps"
-    l1 = tr.l1_traps[0][1]
-    assert int(l1["rob_tag"]) == i0.tag, f"L1 rob_tag {l1['rob_tag']} != {i0.tag}"
-    assert l1["source"] == "vme_ft" and int(l1["opcode"]) == 1 and l1["bits"] == "0x1ffffff"
     assert i0.pass_cyc is None and i0.retired == 0
-    assert all(i.retired == 0 for i in tr.flushed_insns)
-    assert tr.flushes and tr.flushes[0][0] > tr.l1_traps[0][0], "no trap flush after the L1 trap"
-    info("[inj_trap] trap at L1: %s", tr.l1_traps[0][2])
-    info("[inj_trap] then trap flush: %s", tr.flushes[0][2])
-    assert int(l1["cause"]) == 2 and tr.host["ft_cause"] == 2, (l1, tr.host)
+    assert all(i.retired == 0 for i in tr.insns)
+    info("[inj_trap] report: %s", tr.errs[0][2])
+    assert tr.host["ft_cause"] == 2, tr.host
     stuck = await _host_stuck_reset_rerun(fixture, case, 2)
     info("[inj_trap] host ft_cause=2 (VME retries); handler %s; core reset cleared it, "
          "next task ran", "stuck (not halted)" if stuck else "halted")
@@ -686,53 +694,46 @@ async def vme_ft_inj_fp_replay_test(fixture):
 
 @coralflow_test
 async def vme_ft_inj_trap_fe_test(fixture):
-    """Trap order: a younger frontend trap first, then the older VME one.
+    """A normal frontend trap while a VME instruction is failing its retries.
 
     insn0 (vtmmu) fails every attempt and is retrying when a younger vector
     instruction (illegal vwaddu.vx, reaches RvvFrontEnd after a divide) traps
-    in the frontend and is reported at L1 first. When insn0 then exhausts its
-    retries, its own trap must still reach L1 with its rob_tag (the
-    RetirementBuffer can only take the younger trap after insn0, so a lost
-    VME trap would leave both waiting for a flush forever), exactly once,
-    and the trap flush must follow.
+    in the frontend. The frontend trap takes the official path: it is offered
+    on trap_valid_o with cause 0 and is the only trap line. It is never taken
+    by the scalar core, because the older VME instruction never retires: no
+    flush follows, and the FT side is not cleaned up by one. insn0's retries
+    still exhaust and are reported with cause 2, after the frontend trap was
+    offered, and insn0 never retires.
     +VME_FT_INJ_SITE=p1 +VME_FT_INJ_INSN=1 +VME_FT_INJ_ATT=max(RETRY_MAX,1)
     """
     retry_max = _rtl_retry_max()
     nfail = max(retry_max, 1)
     case = Case("inj_trap_fe", "ov_trap_fe", 16, 16, 4, seed=72)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
-                          until="[VME_FT_FLUSH]")
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
     _log_key_events(case, tr)
     assert not tr.errors, "trace violations:\n  " + "\n  ".join(tr.errors[:20])
     allins = tr.insns + tr.flushed_insns
     assert len(allins) == 1, allins
     i0 = allins[0]
     fe = [(t, f, r) for t, f, r in tr.l1_traps if f["source"] == "frontend"]
-    vme = [(t, f, r) for t, f, r in tr.l1_traps if f["source"] == "vme_ft"]
-    info("[inj_trap_fe] insn0 tag=%d; L1 traps: %s", i0.tag,
-         "; ".join(r for _, _, r in tr.l1_traps))
+    info("[inj_trap_fe] insn0 tag=%d; L1 traps: %s; FT reports: %s", i0.tag,
+         "; ".join(r for _, _, r in tr.l1_traps),
+         "; ".join(r for _, _, r in tr.errs))
     assert len(fe) == 1, f"{len(fe)} frontend traps at L1"
     assert int(fe[0][1]["rob_tag"]) != i0.tag
+    assert len(tr.l1_traps) == 1, f"{len(tr.l1_traps)} L1 traps: a failed check is not one"
+    assert int(fe[0][1]["cause"]) == 0
     assert tr.drains and fe[0][0] > tr.drains[0][0], (
         "the frontend trap came before insn0's first failure; not the retry window")
-    assert len(tr.traps) == 1 and int(tr.traps[0][1]["tag"]) == i0.tag
-    assert fe[0][0] < tr.traps[0][0], "frontend trap was not first"
     assert len(tr.drains) == nfail and len(tr.rollbacks) == nfail - 1
-    assert len(vme) == 1, (
-        f"{len(vme)} VME traps at L1 (expected 1 with rob_tag {i0.tag}); "
-        f"VME_FT_TRAP at {tr.traps[0][0]}, flushes {len(tr.flushes)}")
-    assert int(vme[0][1]["rob_tag"]) == i0.tag
-    assert vme[0][1]["opcode"] == "1" and vme[0][1]["bits"] == "0x1ffffff"
-    # the frontend trap carries no FT cause; the VME one sets it
-    assert int(fe[0][1]["cause"]) == 0 and int(vme[0][1]["cause"]) == 2
-    assert tr.host["ft_cause"] == 2, tr.host
-    assert vme[0][0] >= tr.traps[0][0]
-    assert len(tr.l1_traps) == 2, f"{len(tr.l1_traps)} L1 traps"
-    assert tr.flushes and tr.flushes[0][0] > vme[0][0], "no trap flush after the VME trap"
+    assert len(tr.errs) == 1 and int(tr.errs[0][1]["cause"]) == 2, tr.errs
+    assert fe[0][0] < tr.errs[0][0], "the frontend trap was not offered first"
+    # the older VME instruction never retires, so the core never takes the
+    # trap and nothing is flushed; the report is all the host gets
+    assert not tr.flushes, tr.flushes
     assert i0.retired == 0
-    info("[inj_trap_fe] frontend L1 trap rob_tag=%s at %d; insn0 VME_FT_TRAP at %d; "
-         "VME L1 trap rob_tag=%s at %d; flush at %d", fe[0][1]["rob_tag"], fe[0][0],
-         tr.traps[0][0], vme[0][1]["rob_tag"], vme[0][0], tr.flushes[0][0])
+    info("[inj_trap_fe] frontend trap offered rob_tag=%s at %d; VME_FT_ERR cause=2 at %d; "
+         "no flush, nothing taken", fe[0][1]["rob_tag"], fe[0][0], tr.errs[0][0])
 
 
 # ---------------------------------------------------------------------------
@@ -757,20 +758,21 @@ def _spec_count_only(tr, n_issued):
 
 
 def _rspar_trap_checks(case, tr, exp_tag):
-    """One RS parity trap at L1 with exp_tag, and its flush; returns trap cyc."""
+    """One RS parity report attributed to exp_tag; returns its cycle.
+
+    The report stops issue and sets the host's cause 3. It is not a trap: no
+    L1 trap line and no flush follow it, and nothing older than the failing
+    entry is affected.
+    """
     assert len(tr.traps) == 1, f"{len(tr.traps)} VME_FT_TRAP lines"
     trap_t, trap, _ = tr.traps[0]
     assert trap["cause"] == "rspar", trap
-    assert int(trap["tag"]) == exp_tag, f"trap tag {trap['tag']} != {exp_tag}"
-    req = [(t, f) for t, f, _ in tr.rspar if f["trap_req"] == "1"]
-    assert req, "no trap request from the RS"
+    req = [(t, f) for t, f, _ in tr.rspar if f["err_req"] == "1"]
+    assert req, "no error request from the RS"
     assert int(trap["cyc"]) == int(req[0][1]["cyc"]) + 1, (trap, req[0])
-    assert len(tr.l1_traps) == 1, f"{len(tr.l1_traps)} L1 traps"
-    l1_t, l1, l1_raw = tr.l1_traps[0]
-    assert int(l1["rob_tag"]) == exp_tag, f"L1 rob_tag {l1['rob_tag']} != {exp_tag}"
-    assert l1["source"] == "vme_ft" and int(l1["opcode"]) == 1 and l1["bits"] == "0x1ffffff"
-    assert tr.flushes and tr.flushes[0][0] > l1_t, "no trap flush after the L1 trap"
-    info("[%s] L1: %s", case.name, l1_raw)
+    assert len(tr.errs) == 1 and int(tr.errs[0][1]["cause"]) == 3, tr.errs
+    assert not tr.l1_traps and not tr.flushes, (tr.l1_traps, tr.flushes)
+    info("[%s] report: %s", case.name, tr.errs[0][2])
     return int(trap["cyc"])
 
 
@@ -800,8 +802,7 @@ async def vme_ft_inj_rs_par_test(fixture):
     +VME_FT_INJ_SITE=rs +VME_FT_INJ_N=1 +VME_FT_INJ_BIT=0
     """
     case = Case("inj_rs_par", "ov_pair_diff", 16, 16, 4, seed=96)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
-                          until="[VME_FT_FLUSH]")
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
     info("[%s] %s", case.name, _rspar_cfg())
     _log_key_events(case, tr)
     _spec_count_only(tr, 0)
@@ -813,12 +814,12 @@ async def vme_ft_inj_rs_par_test(fixture):
     assert not tr.drains and not tr.rollbacks and not tr.mismatches
     first = tr.rspar[0][1]
     assert int(first["lanes"], 2) & 1 and first["read"] == "g0p0" and first["att"] == "0", first
-    assert int(first["lane0_tag"]) == tag and int(first["tag_copy"]) == tag
+    assert int(first["lane0_tag"]) == tag
     _rspar_trap_checks(case, tr, tag)
     _no_trace_of(tr, tag, "the corrupted instruction")
     info("[%s] stored-payload flip of tag %d caught at its first read (g0p0, att 0): "
          "%s", case.name, tag, tr.rspar[0][2])
-    assert [int(f["cause"]) for _, f, _ in tr.l1_traps] == [3], tr.l1_traps
+    assert [int(f["cause"]) for _, f, _ in tr.errs] == [3], tr.errs
     assert tr.host["ft_cause"] == 3, tr.host
     stuck = await _host_stuck_reset_rerun(fixture, case, 3)
     info("[%s] host ft_cause=3 (VME RS parity); handler %s; core reset cleared it, "
@@ -847,18 +848,20 @@ async def vme_ft_inj_two_traps_test(fixture):
 
     ov_trap_rvv with the VME matmul failing every attempt (insn0, VME
     retries) and RVV injection on every comparison, so the younger vadd.vx
-    exhausts its RVV retries too. Both traps reach L1 before the flush; the
-    host must read the cause of whichever reached L1 first.
+    exhausts its RVV retries too. Both are reported ([VME_FT_ERR], one per
+    source) with no trap and no flush in between; the host must read the
+    cause of whichever was reported first.
     +VME_FT_INJ_SITE=p1 +VME_FT_INJ_INSN=1 +VME_FT_INJ_ATT=3
     +RVV_FT_INJ_N=1 +RVV_FT_INJ_PERSIST=1
     """
     case = Case("inj_two_traps", "ov_trap_rvv", 16, 16, 4, seed=73)
     tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
-                          until="[VME_FT_FLUSH]")
+                          until="[VME_FT_ERR]", until_count=2)
     _log_key_events(case, tr)
-    ft = [(t, f["source"], int(f["cause"])) for t, f, _ in tr.l1_traps if int(f["cause"])]
-    info("[inj_two_traps] L1 FT traps (time, source, cause): %s", ft)
-    assert len(ft) == 2 and {c for _, _, c in ft} == {1, 2}, ft
+    ft = [(t, f["source"], int(f["cause"])) for t, f, _ in tr.errs if int(f["cause"])]
+    info("[inj_two_traps] FT reports (time, source, cause): %s", ft)
+    assert len(ft) >= 2 and {c for _, _, c in ft[:2]} == {1, 2}, ft
+    assert not tr.l1_traps and not tr.flushes, (tr.l1_traps, tr.flushes)
     first = ft[0][2]
     assert tr.host["ft_cause"] == first, (tr.host, ft)
     stuck = await _host_stuck_reset_rerun(fixture, case, first)
@@ -880,8 +883,7 @@ async def vme_ft_inj_rs_mid_par_test(fixture):
     +VME_FT_INJ_SITE=rs_mid +VME_FT_INJ_N=1 +VME_FT_INJ_BIT=0
     """
     case = Case("inj_rs_mid_par", "ov_pair_diff", 16, 16, 4, seed=97)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
-                          until="[VME_FT_FLUSH]")
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
     info("[%s] %s", case.name, _rspar_cfg())
     _log_key_events(case, tr)
     _spec_count_only(tr, 1)
@@ -889,15 +891,15 @@ async def vme_ft_inj_rs_mid_par_test(fixture):
     inj = tr.injects[0][1]
     assert inj["site"] == "rs_mid"
     tag = int(inj["tag"])
-    assert not tr.insns and len(tr.flushed_insns) == 1
-    i0 = tr.flushed_insns[0]
+    assert len(tr.insns) == 1 and not tr.flushed_insns
+    i0 = tr.insns[0]
     assert i0.tag == tag and [a for _, _, a in i0.issues] == [0], i0.issues
     x = i0.first_issue_cyc
     assert int(inj["cyc"]) == x, f"inject at cyc {inj['cyc']}, g0p0 accepted at {x}"
     first = tr.rspar[0][1]
     assert int(first["cyc"]) == x + 1, f"first blocked read at {first['cyc']}, expected {x + 1}"
     assert first["read"] == "g0p1" and first["att"] == "0" and int(first["lanes"], 2) & 1, first
-    assert first["trap_req"] == "1" and int(first["off"]) == 0
+    assert first["err_req"] == "1" and int(first["off"]) == 0
     trap_cyc = _rspar_trap_checks(case, tr, tag)
     assert trap_cyc == x + 2
     assert not tr.drains and not tr.rollbacks and not tr.mismatches, "g0p1 reached the compare"
@@ -910,14 +912,15 @@ async def vme_ft_inj_rs_mid_par_test(fixture):
 async def vme_ft_inj_rs_tag_par_test(fixture):
     """The flip hits the rob_tag field of insn0's first uop.
 
-    The payload now names another instruction (tag ^ 1); parity fails on
-    that group, and the trap carries the RS's copy of the tag, which is the
-    one the dispatcher gave: the trap is attributed to insn0.
+    The payload now names another instruction (tag ^ 1); parity covers that
+    field, so the entry fails at its first read and is never issued under
+    either tag. The report itself carries no tag any more (there is no tag
+    copy to compare against); the trace names the head instruction the block
+    applies to, which is insn0.
     +VME_FT_INJ_SITE=rs +VME_FT_INJ_N=1 +VME_FT_INJ_FIELD=tag +VME_FT_INJ_BIT=0
     """
     case = Case("inj_rs_tag_par", "ov_pair_diff", 16, 16, 4, seed=98)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
-                          until="[VME_FT_FLUSH]")
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
     _log_key_events(case, tr)
     _spec_count_only(tr, 0)
     inj = tr.injects[0][1]
@@ -925,12 +928,11 @@ async def vme_ft_inj_rs_tag_par_test(fixture):
     tag = int(inj["tag"])
     first = tr.rspar[0][1]
     assert int(first["lane0_tag"]) == tag ^ 1, f"payload tag {first['lane0_tag']}, expected {tag ^ 1}"
-    assert int(first["tag_copy"]) == tag
     assert not tr.insns and not tr.flushed_insns
     _rspar_trap_checks(case, tr, tag)
     _no_trace_of(tr, tag, "the corrupted instruction")
     _no_trace_of(tr, tag ^ 1, "the tag the payload names")
-    info("[%s] payload rob_tag %d, trap and L1 carry %d", case.name, tag ^ 1, tag)
+    info("[%s] payload rob_tag %d, head (reported) tag %d", case.name, tag ^ 1, tag)
 
 
 @coralflow_test
@@ -945,8 +947,7 @@ async def vme_ft_inj_rs_young_par_test(fixture):
     +VME_FT_INJ_SITE=rs +VME_FT_INJ_N=2 +VME_FT_INJ_LANE=2 +VME_FT_INJ_FIELD=vs1 +VME_FT_INJ_BIT=5
     """
     case = Case("inj_rs_young_par", "ov_pair_diff", 16, 16, 4, seed=99)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
-                          until="[VME_FT_FLUSH]")
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
     _log_key_events(case, tr)
     _spec_count_only(tr, 1)
     inj = tr.injects[0][1]
@@ -957,16 +958,16 @@ async def vme_ft_inj_rs_young_par_test(fixture):
     assert i0.retired == 1, f"insn0 retired {i0.retired} times"
     assert len(i0.committed) == 256
     first = tr.rspar[0][1]
-    assert int(first["off"]) == 4 and first["trap_req"] == "0" and first["wide"] == "1", first
+    assert int(first["off"]) == 4 and first["err_req"] == "0" and first["wide"] == "1", first
     assert int(first["lanes"], 2) == 0b0100, first
     assert int(first["cyc"]) < i0.pass_cyc, "insn1 was not blocked while insn0 was in flight"
-    req = [f for _, f, _ in tr.rspar if f["trap_req"] == "1"]
-    assert int(req[0]["cyc"]) > i0.pass_cyc, "trap requested before insn0 passed"
+    req = [f for _, f, _ in tr.rspar if f["err_req"] == "1"]
+    assert int(req[0]["cyc"]) > i0.pass_cyc, "reported before insn0 passed"
     _rspar_trap_checks(case, tr, t1)
     _no_trace_of(tr, t1, "the corrupted younger instruction")
-    assert i0.retire_time < tr.flushes[0][0], "insn0 retire came after the flush"
+    assert not tr.flushes, "an FT error must not flush"
     info("[%s] insn1 (tag %d) blocked from cyc %s with insn0 (tag %d) in flight; insn0 "
-         "pass cyc=%d, retired; trap request cyc=%s", case.name, t1, first["cyc"],
+         "pass cyc=%d, retired; report request cyc=%s", case.name, t1, first["cyc"],
          i0.tag, i0.pass_cyc, req[0]["cyc"])
 
 

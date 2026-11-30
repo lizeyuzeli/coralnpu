@@ -33,15 +33,11 @@
 //     corrupted payload is never accepted. Older PE instructions are already
 //     fully issued and keep checking, committing and retiring.
 //   - par_trap = par_blk while the failing entry is the oldest in the RS
-//     (off == 0): nothing issued and unchecked is older, so it may trap now.
-//     A younger one waits until the older ones pass, or until a rollback
-//     takes the view back to them.
-//   - par_tag is the rob_tag of the entry at the view head, from a separate
-//     copy (datain_tag) written at push. Parity only detects, so a flip in
-//     the payload's rob_tag field could not be undone; under a single fault
-//     the copy is intact whenever the payload fails. The copy itself is not
-//     checked: when it is the one flipped, the payload is intact, nothing
-//     traps, and the copy is never used.
+//     (off == 0): nothing issued and unchecked is older, so it may be
+//     reported now. A younger one waits until the older ones pass, or until
+//     a rollback takes the view back to them.
+//   - The report carries no rob_tag: parity detects, it cannot restore, and
+//     the payload's own rob_tag field is covered by the same parity.
 
 `ifdef VME_FT_ON
 
@@ -49,8 +45,7 @@ module zvt_ft_rs #(
   parameter type T = logic [7:0],
   parameter M      = 3,     // push slots per cycle
   parameter N      = 4,     // issue view width (ZVT_LMUL)
-  parameter DEPTH  = 12,
-  parameter TW     = 4      // rob_tag width (copy kept with VME_FT_RSPAR_ON)
+  parameter DEPTH  = 12
 ) (
   input  logic          clk,
   input  logic          rst_n,
@@ -70,13 +65,11 @@ module zvt_ft_rs #(
   input  logic          clear
 `ifdef VME_FT_RSPAR_ON
   ,
-  input  logic [M-1:0][TW-1:0] datain_tag,  // rob_tag of each push slot
   input  logic                 wide,        // lane 0's instruction reads all N lanes
   output logic [N-1:0]         issue_go,    // issue_vld, all 0 while par_blk
   output logic [N-1:0]         par_err,     // visible lanes failing parity
   output logic                 par_blk,     // the next read would use a failing lane
-  output logic                 par_trap,    // par_blk on the oldest entry: trap now
-  output logic [TW-1:0]        par_tag      // rob_tag of the entry at the view head
+  output logic                 par_trap     // par_blk on the oldest entry: report now
 `endif
 `ifdef VME_FT_INJECT_ON
   ,
@@ -85,18 +78,17 @@ module zvt_ft_rs #(
   //   inj_push[k]  the entry written from push slot k stores datain ^ inj_mask
   //                (04 §4.3 site rs: the payload goes bad right after it is
   //                written, before the first issue)
-  //   inj_flip     XOR inj_mask (payload), inj_pmask (parity bits, RSPAR) and
-  //                inj_tmask (rob_tag copy, RSPAR) into the stored entry at
-  //                view lane inj_lane, or at rptr + inj_lane when inj_head
-  //                (site rs_mid: lane 0 right after g0p0). The entry stays
-  //                corrupted, so a replay reads the same bad payload.
+  //   inj_flip     XOR inj_mask (payload) and inj_pmask (parity bits, RSPAR)
+  //                into the stored entry at view lane inj_lane, or at
+  //                rptr + inj_lane when inj_head (site rs_mid: lane 0 right
+  //                after g0p0). The entry stays corrupted, so a replay reads
+  //                the same bad payload.
   input  logic [M-1:0]         inj_push,
   input  logic                 inj_flip,
   input  logic                 inj_head,
   input  logic [$clog2(DEPTH)-1:0] inj_lane,
   input  T                     inj_mask,
-  input  logic [($bits(T)+31)/32-1:0] inj_pmask,
-  input  logic [TW-1:0]        inj_tmask
+  input  logic [($bits(T)+31)/32-1:0] inj_pmask
 `endif
 );
 
@@ -123,14 +115,12 @@ module zvt_ft_rs #(
   // --- push compaction ---------------------------------------------
   logic [M-1:0] push_seq;
   T     [M-1:0] datain_seq;
-  logic [M-1:0][TW-1:0] tag_seq;
   logic [M-1:0] inj_seq;
   int           push_count;
 
   always_comb begin
     push_seq   = '0;
     datain_seq = '0;
-    tag_seq    = '0;
     inj_seq    = '0;
     pushRdy    = '0;
     push_count = 0;
@@ -140,9 +130,6 @@ module zvt_ft_rs #(
       if (push[k]) begin
         push_seq[push_count]   = 1'b1;
         datain_seq[push_count] = datain[k];
-      `ifdef VME_FT_RSPAR_ON
-        tag_seq[push_count]    = datain_tag[k];
-      `endif
       `ifdef VME_FT_INJECT_ON
         inj_seq[push_count]    = inj_push[k];
       `endif
@@ -164,7 +151,6 @@ module zvt_ft_rs #(
 
 `ifdef VME_FT_RSPAR_ON
   logic [NPAR-1:0]  par_mem [DEPTH];
-  logic [TW-1:0]    tag_mem [DEPTH];
   logic [N-1:0][NPAR-1:0] par_syn;   // per lane: groups that fail
 
   always_comb begin
@@ -174,7 +160,6 @@ module zvt_ft_rs #(
     end
     par_blk  = par_err[0] || (wide && (|par_err[N-1:1]));
     par_trap = par_blk && (off == '0);
-    par_tag  = tag_mem[wrap(int'(rptr) + int'(off))];
     issue_go = issue_vld & {N{!par_blk}};
   end
 `endif
@@ -214,7 +199,6 @@ module zvt_ft_rs #(
       for (int j = 0; j < DEPTH; j++) mem[j] <= '0;
     `ifdef VME_FT_RSPAR_ON
       for (int j = 0; j < DEPTH; j++) par_mem[j] <= '0;   // parity of all-zero
-      for (int j = 0; j < DEPTH; j++) tag_mem[j] <= '0;
     `endif
     end else if (clear) begin
       wptr        <= '0;
@@ -232,7 +216,6 @@ module zvt_ft_rs #(
         `ifdef VME_FT_RSPAR_ON
           // from datain, the value the dispatcher handed over
           par_mem[wrap(int'(wptr) + j)] <= gen_par(datain_seq[j]);
-          tag_mem[wrap(int'(wptr) + j)] <= tag_seq[j];
         `endif
         end
 `ifdef VME_FT_INJECT_ON
@@ -240,7 +223,6 @@ module zvt_ft_rs #(
         mem[inj_idx] <= mem[inj_idx] ^ inj_mask;
       `ifdef VME_FT_RSPAR_ON
         par_mem[inj_idx] <= par_mem[inj_idx] ^ inj_pmask;
-        tag_mem[inj_idx] <= tag_mem[inj_idx] ^ inj_tmask;
       `endif
       end
 `endif
@@ -282,8 +264,8 @@ module zvt_ft_rs #(
   initial begin
     string path, line;
     int    fd;
-    line = $sformatf("[VME_FT_CFG] 0 rspar=1 payload_bits=%0d parity_groups=%0d tag_copy_bits=%0d depth=%0d",
-                     W, NPAR, TW, DEPTH);
+    line = $sformatf("[VME_FT_CFG] 0 rspar=1 payload_bits=%0d parity_groups=%0d depth=%0d",
+                     W, NPAR, DEPTH);
     $display("%s", line);
     if ($value$plusargs("VME_FT_TRACE=%s", path)) begin
       fd = $fopen(path, "a");

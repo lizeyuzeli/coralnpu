@@ -11,8 +11,11 @@
 //    slot for that RS and the RS has room. Dispatch never waits on FT.
 //  * Results: the first result of an FT entry is held here; the ROB only
 //    sees the result once two executions agree. On mismatch both copies are
-//    re-executed, up to `RVV_FT_RETRY_MAX times; after that a trap is raised
-//    through the existing RVV trap path (mcause=2, sentinel mtval).
+//    re-executed, up to `RVV_FT_RETRY_MAX times; after that the entry is
+//    abandoned and one pulse on err_valid_o reports it to the host status
+//    word (ft_cause). No trap, no flush: the abandoned entry never reaches
+//    the ROB, so the core stalls behind it, but nothing else is stopped and
+//    nothing is retried again.
 //
 // Whitelist: ALU (except VEU_CMP, which accumulates across uops), MUL/MAC,
 // DIV/FDIV, FALU with VEU_FMA. Only uops that own a ROB entry.
@@ -71,9 +74,8 @@ module rvv_backend_ft
     input  PU2ROB_t     [`NUM_SMPORT-1:0]       res_arb2ft,
     output logic        [`NUM_SMPORT-1:0]       res_valid_ft2rob,
     output PU2ROB_t     [`NUM_SMPORT-1:0]       res_ft2rob,
-  // unrecoverable error -> RVV trap path
-    output logic                                trap_valid_o,
-    output RVVInstruction                       trap_data_o
+  // unrecoverable error -> host status word (ft_cause), not a trap
+    output logic                                err_valid_o
 );
 
 // ---parameters------------------------------------------------------
@@ -104,9 +106,9 @@ module rvv_backend_ft
   logic [D-1:0][1:0]            pend;              // copies still to issue
   logic [D-1:0]                 have;              // one result held
   logic [D-1:0][RW-1:0]         retry;
+`ifndef SYNTHESIS
+  // rob_tag of the entry, for the trace only
   logic [D-1:0][`ROB_TAG_WIDTH-1:0] tag;
-`ifdef TB_SUPPORT
-  logic [D-1:0][`PC_WIDTH-1:0]  pc;
 `endif
   PU2ROB_t [D-1:0]              hold;
 
@@ -222,9 +224,8 @@ module rvv_backend_ft
 // ---results: pair, compare, forward--------------------------------
   localparam int NP = `NUM_SMPORT;
 
-  logic [NP-1:0]    hit, first, has_partner, decide, store, match, fwd, trap_fire;
+  logic [NP-1:0]    hit, first, has_partner, decide, store, match, fwd, err;
   logic [NP-1:0]    inj_mask;
-  logic             trap_sent;   // a trap is out, waiting for the flush
   PU2ROB_t [NP-1:0] other;
 
   function automatic logic same_result(input PU2ROB_t a, input PU2ROB_t b);
@@ -295,11 +296,11 @@ module rvv_backend_ft
       if (inj_mask[j]) cmp_b.w_data[0] = ~cmp_b.w_data[0];
       match[j]     = decide[j] && same_result(res_arb2ft[j], cmp_b);
       fwd[j]       = decide[j] && match[j];
-      trap_fire[j] = decide[j] && !match[j] &&
+      // Out of retries: report, do not replay. One report per cycle (a
+      // later one would carry the same cause anyway).
+      err[j]       = decide[j] && !match[j] &&
                      (retry[res_arb2ft[j].rob_entry] == RW'(RMAX));
-      // Report one trap per flush; the scalar core flushes everything.
-      for (int p = 0; p < j; p++) if (trap_fire[p]) trap_fire[j] = 1'b0;
-      if (trap_sent) trap_fire[j] = 1'b0;
+      for (int p = 0; p < j; p++) if (err[p]) err[j] = 1'b0;
       // Non-FT results pass through; an FT entry reaches the ROB once,
       // after both executions agree.
       res_valid_ft2rob[j] = res_valid_arb2ft[j] && (!hit[j] || fwd[j]);
@@ -315,9 +316,8 @@ module rvv_backend_ft
       pend  <= '0;
       have  <= '0;
       retry <= '0;
+`ifndef SYNTHESIS
       tag   <= '0;
-`ifdef TB_SUPPORT
-      pc    <= '0;
 `endif
     end else if (flush) begin
       vld  <= '0;
@@ -331,9 +331,8 @@ module rvv_backend_ft
           pend [alloc_entry[i]] <= 2'd1;      // copy-1 went out with dispatch
           have [alloc_entry[i]] <= 1'b0;
           retry[alloc_entry[i]] <= '0;
+`ifndef SYNTHESIS
           tag  [alloc_entry[i]] <= uop_dp2rob[i].rob_tag;
-`ifdef TB_SUPPORT
-          pc   [alloc_entry[i]] <= uop_dp2rob[i].uop_pc;
 `endif
         end
       end
@@ -347,10 +346,10 @@ module rvv_backend_ft
           have[e] <= 1'b0;
           if (match[j]) begin
             vld[e] <= 1'b0;                   // verified result goes to ROB
-          end else if (!trap_fire[j]) begin
+          end else if (!err[j]) begin
             pend [e] <= 2'd2;                 // replay both copies
             retry[e] <= retry[e] + 1'b1;
-          end                                 // else: wait for trap flush
+          end                                 // else: out of retries, abandoned
         end
       end
     end
@@ -361,38 +360,20 @@ module rvv_backend_ft
       if (store[j]) hold[res_arb2ft[j].rob_entry] <= res_arb2ft[j];
   end
 
-// ---trap report-----------------------------------------------------
-  // Sentinel instruction: opcode LOAD with all bits set (mew=1, reserved in
-  // RVV 1.0), so mtval = 0xFFFF_FF87 cannot come from a real instruction.
+// ---error report-----------------------------------------------------
+  // One-cycle pulse per abandoned entry; the cause latch in RvvCore owns
+  // the state, so a second report changes nothing there.
   always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      trap_valid_o <= 1'b0;
-      trap_data_o  <= '0;
-      trap_sent    <= 1'b0;
-    end else begin
-      trap_valid_o <= |trap_fire && !flush;
-      trap_sent    <= flush ? 1'b0 : (trap_sent | (|trap_fire));
-      for (int j = NP-1; j >= 0; j--) begin
-        if (trap_fire[j]) begin
-          trap_data_o.rob_tag <= tag[res_arb2ft[j].rob_entry];
-`ifdef TB_SUPPORT
-          trap_data_o.pc      <= pc[res_arb2ft[j].rob_entry];
-`else
-          trap_data_o.pc      <= '0;
-`endif
-          trap_data_o.opcode  <= LOAD;
-          trap_data_o.bits    <= '1;
-        end
-      end
-    end
+    if (!rst_n) err_valid_o <= 1'b0;
+    else        err_valid_o <= |err && !flush;
   end
 
 // ---simulation-only observability-----------------------------------
 `ifndef SYNTHESIS
-  longint unsigned st_alloc, st_copy2, st_cmp, st_match, st_mismatch, st_trap;
+  longint unsigned st_alloc, st_copy2, st_cmp, st_match, st_mismatch, st_err;
   longint unsigned st_unit [NU];
   initial begin
-    st_alloc = 0; st_copy2 = 0; st_cmp = 0; st_match = 0; st_mismatch = 0; st_trap = 0;
+    st_alloc = 0; st_copy2 = 0; st_cmp = 0; st_match = 0; st_mismatch = 0; st_err = 0;
     for (int u = 0; u < NU; u++) st_unit[u] = 0;
   end
   always @(posedge clk) begin  // sim-only counters, kept across test resets
@@ -402,7 +383,7 @@ module rvv_backend_ft
       st_cmp      <= st_cmp      + $countones(decide);
       st_match    <= st_match    + $countones(fwd);
       st_mismatch <= st_mismatch + $countones(decide & ~match);
-      st_trap     <= st_trap     + $countones(trap_fire);
+      st_err      <= st_err      + $countones(err);
       for (int u = 0; u < NU; u++) st_unit[u] <= st_unit[u] + 64'(inj_fire[u]);
     end
   end
@@ -412,15 +393,15 @@ module rvv_backend_ft
       if (decide[j] && !match[j])
         $display("[RVV_FT] %0t mismatch rob_entry=%0d unit=%0d retry=%0d%s pc_a=%h pc_b=%h a=%h b=%h", $time,
                  res_arb2ft[j].rob_entry, unit[res_arb2ft[j].rob_entry], retry[res_arb2ft[j].rob_entry],
-                 trap_fire[j] ? " -> TRAP" : " -> replay",
+                 err[j] ? " -> REPORT" : " -> replay",
 `ifdef TB_SUPPORT
                  res_arb2ft[j].uop_pc, other[j].uop_pc,
 `else
                  0, 0,
 `endif
                  res_arb2ft[j].w_data, other[j].w_data);
-      if (trap_fire[j])
-        $display("[RVV_FT] %0t trap_fire rob_entry=%0d rob_tag=%0d rptr=%0d", $time,
+      if (err[j])
+        $display("[RVV_FT] %0t report rob_entry=%0d rob_tag=%0d rptr=%0d", $time,
                  res_arb2ft[j].rob_entry, tag[res_arb2ft[j].rob_entry], rob_rptr);
       if (inj_mask[j])
         $display("[RVV_FT] %0t inject rob_entry=%0d", $time, res_arb2ft[j].rob_entry);
@@ -432,12 +413,12 @@ module rvv_backend_ft
   always_ff @(posedge clk) begin
     flush_q <= flush;
     if (flush && !flush_q) $display("[RVV_FT] %0t flush (vld=%b)", $time, vld);
-    if (trap_valid_o) $display("[RVV_FT] %0t trap_valid_o rob_tag=%0d", $time, trap_data_o.rob_tag);
+    if (err_valid_o) $display("[RVV_FT] %0t err_valid_o", $time);
   end
 `endif
   final begin
-    $display("[RVV_FT] stats: alloc=%0d copy2_issued=%0d compares=%0d match=%0d mismatch=%0d trap=%0d",
-             st_alloc, st_copy2, st_cmp, st_match, st_mismatch, st_trap);
+    $display("[RVV_FT] stats: alloc=%0d copy2_issued=%0d compares=%0d match=%0d mismatch=%0d err=%0d",
+             st_alloc, st_copy2, st_cmp, st_match, st_mismatch, st_err);
     $display("[RVV_FT] copy2 by unit: alu=%0d mul=%0d div=%0d falu=%0d",
              st_unit[0], st_unit[1], st_unit[2], st_unit[3]);
   end

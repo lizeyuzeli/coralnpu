@@ -85,6 +85,7 @@ class Mon:
     def __init__(self, dut):
         self.dut, self.cyc, self.retires, self.mt_writes = dut, 0, [], []
         self.states = []
+        self.errs = []   # uncorrectable-error reports (cycle, rspar)
         cocotb.start_soon(self._run())
 
     async def _run(self):
@@ -98,6 +99,8 @@ class Mon:
                 self.retires.append((self.cyc, int(d.rt_tag_o.value), int(d.rt_is_pe_o.value)))
             if int(d.mt_wr_o.value):
                 self.mt_writes.append(self.cyc)
+            if int(d.ft_err_o.value):
+                self.errs.append((self.cyc, int(d.ft_err_rspar_o.value)))
 
 
 def _needs(**want):
@@ -157,6 +160,8 @@ async def zvt_ft_unit_flush_in_drain_test(dut):
     late_writes = [c for c in mon.mt_writes if c > t_flush + 1]
     assert not late_writes, f"tile writes after the flush at cycles {late_writes[:5]}"
     assert not mon.retires, f"retires after/without check: {mon.retires}"
+    # the flush cancelled the work before its retries ran out: nothing to report
+    assert not mon.errs, f"uncorrectable-error report for cancelled work: {mon.errs}"
     for sig in ("ft_state_o", "rs_count_o", "rs_off_o", "rtq_count_o", "mtinfo_count_o"):
         assert int(getattr(dut, sig).value) == 0, f"{sig}={int(getattr(dut, sig).value)} after flush"
     assert not int(dut.zvt_busy_o.value), "zvt still busy after flush"

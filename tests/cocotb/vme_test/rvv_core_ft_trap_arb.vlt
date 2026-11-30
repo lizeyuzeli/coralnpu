@@ -1,4 +1,0 @@
-`verilator_config
-
-// rvv_core_ft_trap_arb_wrapper: ports for cocotb
-public -module "rvv_core_ft_trap_arb_wrapper" -var "*"

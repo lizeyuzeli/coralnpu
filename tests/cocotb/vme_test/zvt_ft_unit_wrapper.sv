@@ -68,9 +68,8 @@ module zvt_ft_unit_wrapper (
   output logic [1:0]                ft_state_o,
   output logic                      ft_pass_o,
   output logic                      ft_rollback_o,
-  output logic                      ft_trap_o,
-  output logic [`ROB_TAG_WIDTH-1:0] ft_trap_tag_o,
-  output logic                      ft_trap_rspar_o,
+  output logic                      ft_err_o,
+  output logic                      ft_err_rspar_o,
   output logic [4:0]                rs_count_o,
   output logic [4:0]                rs_off_o,
   output logic [3:0]                rtq_count_o,
@@ -82,7 +81,6 @@ module zvt_ft_unit_wrapper (
   output logic [3:0]                par_err_o,     // RSPAR, combinational
   output logic                      par_blk_o,
   output logic                      par_trap_o,
-  output logic [`ROB_TAG_WIDTH-1:0] par_tag_o,
 
   // zvt_ft's pass this cycle (combinational, before any flush gating), so
   // the bench can place a flush on the pass cycle itself
@@ -242,31 +240,25 @@ module zvt_ft_unit_wrapper (
 `ifdef VME_FT_RSPAR_ON
   logic                      rs_wide, rs_par_blk, rs_par_trap;
   logic [N-1:0]              rs_par_err;
-  logic [`ROB_TAG_WIDTH-1:0] rs_par_tag;
-  logic [M-1:0][`ROB_TAG_WIDTH-1:0] ptag;
-  for (genvar k = 0; k < M; k++) begin : g_ptag
-    assign ptag[k] = pdata[k].rob_tag;
-  end
   assign uop_vld = hold_i ? '0 : rs_go;
 `else
   assign uop_vld = hold_i ? '0 : rs_vld;
 `endif
 
-  zvt_ft_rs #(.T(ZVT_RS_t), .M(M), .N(N), .DEPTH(`VME_FT_RS_DEPTH), .TW(`ROB_TAG_WIDTH)) u_rs (
+  zvt_ft_rs #(.T(ZVT_RS_t), .M(M), .N(N), .DEPTH(`VME_FT_RS_DEPTH)) u_rs (
     .clk(clk), .rst_n(rst_n),
     .push(push), .pushRdy(), .datain(pdata), .almost_full(rs_afull),
     .issue_vld(rs_vld), .issue_data(uop),
     .iss(pe_pop), .rel(rel), .misc_pop(uop_rdy[0] & !pe_pop),
     .rollback(rollback), .clear(flush)
 `ifdef VME_FT_RSPAR_ON
-    , .datain_tag(ptag), .wide(rs_wide), .issue_go(rs_go), .par_err(rs_par_err),
-    .par_blk(rs_par_blk), .par_trap(rs_par_trap), .par_tag(rs_par_tag)
+    , .wide(rs_wide), .issue_go(rs_go), .par_err(rs_par_err),
+    .par_blk(rs_par_blk), .par_trap(rs_par_trap)
 `endif
 `ifdef VME_FT_INJECT_ON
     , .inj_push(push_inj), .inj_flip(inj_now), .inj_head(inj_head),
     .inj_lane($clog2(`VME_FT_RS_DEPTH)'(inj_lane)), .inj_mask(inj_mask),
-    .inj_pmask((inj_tgt == 2'd1) ? (NPAR'(1) << (inj_bit % NPAR)) : NPAR'(0)),
-    .inj_tmask((inj_tgt == 2'd2) ? (`ROB_TAG_WIDTH'(1) << (inj_bit % `ROB_TAG_WIDTH)) : `ROB_TAG_WIDTH'(0))
+    .inj_pmask((inj_tgt == 2'd1) ? (NPAR'(1) << (inj_bit % NPAR)) : NPAR'(0))
 `endif
   );
   assign rs_rptr_o = 4'(u_rs.rptr);
@@ -275,12 +267,10 @@ module zvt_ft_unit_wrapper (
   assign par_err_o  = 4'(rs_par_err);
   assign par_blk_o  = rs_par_blk;
   assign par_trap_o = rs_par_trap;
-  assign par_tag_o  = rs_par_tag;
 `else
   assign par_err_o  = '0;
   assign par_blk_o  = 1'b0;
   assign par_trap_o = 1'b0;
-  assign par_tag_o  = '0;
 `endif
 
   logic         res_vld;
@@ -293,7 +283,6 @@ module zvt_ft_unit_wrapper (
   logic         rt_vld;
   VMERT_t       rt;
   logic         trap;
-  logic [`ROB_TAG_WIDTH-1:0] trap_tag;
   logic         trap_rspar;
   logic         busy;
 
@@ -306,10 +295,10 @@ module zvt_ft_unit_wrapper (
     .fpexpVld(fpexp_vld), .fpexp(fpexp), .fpexpRdy(1'b1),
     .vmeRtVld(rt_vld), .vmeRt(rt), .vmeRtRdy(vmeRtRdy_i),
     .ftRel(rel), .ftRollback(rollback),
-    .vmeFtTrap(trap), .vmeFtTrapTag(trap_tag), .vmeFtTrapRspar(trap_rspar),
+    .vmeFtErr(trap), .vmeFtErrRspar(trap_rspar),
 `ifdef VME_FT_RSPAR_ON
     .ftRsWide(rs_wide), .ftRsParErr(rs_par_err), .ftRsParBlk(rs_par_blk),
-    .ftRsParTrap(rs_par_trap), .ftRsParTag(rs_par_tag),
+    .ftRsParTrap(rs_par_trap),
 `endif
 `ifdef VME_FT_INJECT_ON
     .ftG0Strobe(),
@@ -319,7 +308,7 @@ module zvt_ft_unit_wrapper (
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      rt_vld_o <= 1'b0; ft_pass_o <= 1'b0; ft_rollback_o <= 1'b0; ft_trap_o <= 1'b0;
+      rt_vld_o <= 1'b0; ft_pass_o <= 1'b0; ft_rollback_o <= 1'b0; ft_err_o <= 1'b0;
       mt_wr_o <= 1'b0;
     end else begin
       rt_vld_o       <= rt_vld && vmeRtRdy_i;
@@ -328,9 +317,8 @@ module zvt_ft_unit_wrapper (
       ft_state_o     <= zvt_inst.u_zvt_ft.state;
       ft_pass_o      <= zvt_inst.u_zvt_ft.ft_pass_o;
       ft_rollback_o  <= rollback;
-      ft_trap_o      <= trap;
-      ft_trap_tag_o  <= trap_tag;
-      ft_trap_rspar_o <= trap_rspar;
+      ft_err_o       <= trap;
+      ft_err_rspar_o <= trap_rspar;
       rs_count_o     <= 5'(u_rs.entry_count);
       rs_off_o       <= 5'(u_rs.off);
       mt_wr_o        <= |zvt_inst.ft_mt_wen;

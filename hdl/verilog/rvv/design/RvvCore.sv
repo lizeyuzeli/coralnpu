@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Anything under FT_ON reports uncorrectable errors to the host status word
+// (ft_cause_o) and nothing else; the trap output stays the official one.
 `ifdef RVV_FT_ON
-  `define RVVCORE_FT_TRAP_MERGE
+  `define RVVCORE_FT_ON_ANY
 `elsif VME_FT_ON
-  `define RVVCORE_FT_TRAP_MERGE
+  `define RVVCORE_FT_ON_ANY
 `endif
 
 module RvvCore #(parameter N = 4,
@@ -143,74 +145,72 @@ module RvvCore #(parameter N = 4,
   input  logic vmeRtRdy_i
 `endif
 );
-`ifdef RVVCORE_FT_TRAP_MERGE
-  // Frontend traps and backend FT traps (RVV FT, VME FT) share the trap
-  // output; see rvv_core_ft_trap_arb below for the order rules.
-  logic          fe_trap_valid;
-  RVVInstruction fe_trap_data;
-  logic          ft_trap_valid;
-  RVVInstruction ft_trap_data;
-  logic                      vme_trap_valid;
-  logic [`ROB_TAG_WIDTH-1:0] vme_trap_tag;
-  logic                      vme_trap_rspar;
-  logic [1:0]                trap_src;
-  logic [1:0]                trap_cause;
-`ifndef RVV_FT_ON
-  assign ft_trap_valid = 1'b0;
-  assign ft_trap_data  = '0;
+`ifdef RVV_FT_ON
+  logic ft_err_valid;
 `endif
-`ifndef VME_FT_ON
-  assign vme_trap_valid = 1'b0;
-  assign vme_trap_tag   = '0;
-  assign vme_trap_rspar = 1'b0;
-`endif
-  rvv_core_ft_trap_arb u_ft_trap_arb (
-    .clk          (clk),
-    .rstn         (rstn),
-    .flush        (flush),
-    .fe_valid_i   (fe_trap_valid),
-    .fe_data_i    (fe_trap_data),
-    .rvv_valid_i  (ft_trap_valid),
-    .rvv_data_i   (ft_trap_data),
-    .vme_valid_i  (vme_trap_valid),
-    .vme_tag_i    (vme_trap_tag),
-    .vme_rspar_i  (vme_trap_rspar),
-    .trap_valid_o (trap_valid_o),
-    .trap_data_o  (trap_data_o),
-    .src_o        (trap_src),
-    .cause_o      (trap_cause),
-    .ft_cause_o   (ft_cause_o)
-  );
-`ifndef SYNTHESIS
 `ifdef VME_FT_ON
-  int vme_l1_fd;
-  initial begin
-    string path;
-    vme_l1_fd = 0;
-    if ($value$plusargs("VME_FT_TRACE=%s", path)) vme_l1_fd = $fopen(path, "a");
-  end
-  always_ff @(posedge clk) begin
-    if (rstn && trap_valid_o) begin
-      string src, line;
-      case (trap_src)
-        2'd2:    src = "rvv_ft";
-        2'd3:    src = "vme_ft";
-        default: src = "frontend";
-      endcase
-      line = $sformatf("[VME_FT_L1_TRAP] %0t trap_valid_o=1 rob_tag=%0d opcode=%0d bits=0x%07h source=%s cause=%0d",
-                       $time, trap_data_o.rob_tag, trap_data_o.opcode, trap_data_o.bits, src, trap_cause);
-      $display("%s", line);
-      if (vme_l1_fd != 0) begin
-        $fdisplay(vme_l1_fd, "%s", line);
-        $fflush(vme_l1_fd);
-      end
-    end
-  end
+  logic vme_ft_err_valid;
+  logic vme_ft_err_rspar;
 `endif
+`ifdef RVVCORE_FT_ON_ANY
+  // Uncorrectable FT errors are reported to the host through the status
+  // word only. They do not raise a trap in the scalar core: trap_valid_o and
+  // trap_data_o stay the official frontend ones, and a normal trap flushes
+  // the FT work in flight as it always did.
+  rvv_core_ft_cause u_ft_cause (
+    .clk        (clk),
+    .rstn       (rstn),
+`ifdef RVV_FT_ON
+    .rvv_err_i  (ft_err_valid),
+`else
+    .rvv_err_i  (1'b0),
 `endif
+`ifdef VME_FT_ON
+    .vme_err_i  (vme_ft_err_valid),
+    .vme_rspar_i(vme_ft_err_rspar),
+`else
+    .vme_err_i  (1'b0),
+    .vme_rspar_i(1'b0),
+`endif
+    .ft_cause_o (ft_cause_o)
+  );
 `else
   assign ft_cause_o = 2'd0;
 `endif
+`ifndef SYNTHESIS
+`ifdef RVVCORE_FT_ON_ANY
+  // Sim-only trace: the trap output (frontend traps only now) and each
+  // FT error report. `source` on the trap line is kept for the benches.
+  int ft_l1_fd;
+  initial begin
+    string path;
+    ft_l1_fd = 0;
+    if ($value$plusargs("VME_FT_TRACE=%s", path)) ft_l1_fd = $fopen(path, "a");
+  end
+  task automatic ft_l1_log(string line);
+    $display("%s", line);
+    if (ft_l1_fd != 0) begin
+      $fdisplay(ft_l1_fd, "%s", line);
+      $fflush(ft_l1_fd);
+    end
+  endtask
+  always_ff @(posedge clk) begin
+    if (rstn && trap_valid_o)
+      ft_l1_log($sformatf("[VME_FT_L1_TRAP] %0t trap_valid_o=1 rob_tag=%0d opcode=%0d bits=0x%07h source=frontend cause=0",
+                          $time, trap_data_o.rob_tag, trap_data_o.opcode, trap_data_o.bits));
+`ifdef RVV_FT_ON
+    if (rstn && ft_err_valid)
+      ft_l1_log($sformatf("[VME_FT_ERR] %0t source=rvv_ft cause=1", $time));
+`endif
+`ifdef VME_FT_ON
+    if (rstn && vme_ft_err_valid)
+      ft_l1_log($sformatf("[VME_FT_ERR] %0t source=vme_ft cause=%0d", $time,
+                          vme_ft_err_rspar ? 2'd3 : 2'd2));
+`endif
+  end
+`endif
+`endif
+
   logic [N-1:0] frontend_cmd_valid;
   RVVCmd [N-1:0] frontend_cmd_data;
   logic [$clog2(2*N + 1)-1:0] queue_capacity_internal;
@@ -238,13 +238,8 @@ module RvvCore #(parameter N = 4,
       .cmd_data_o(frontend_cmd_data),
       .queue_capacity_i(queue_capacity_internal),
       .queue_capacity_o(queue_capacity),
-`ifdef RVVCORE_FT_TRAP_MERGE
-      .trap_valid_o(fe_trap_valid),
-      .trap_data_o(fe_trap_data),
-`else
       .trap_valid_o(trap_valid_o),
       .trap_data_o(trap_data_o),
-`endif
       .config_state_valid(config_state_valid),
       .config_state(config_state),
       .vme_mtype_valid_o(vme_mtype_valid_o),
@@ -434,13 +429,11 @@ module RvvCore #(parameter N = 4,
       .vcsr_ready(vcsr_ready),
       .rd_valid_rob2rt_o(rd_valid_rob2rt_o),
 `ifdef RVV_FT_ON
-      .ft_trap_valid_o(ft_trap_valid),
-      .ft_trap_data_o(ft_trap_data),
+      .ft_err_valid_o(ft_err_valid),
 `endif
 `ifdef VME_FT_ON
-      .vme_ft_trap_valid_o(vme_trap_valid),
-      .vme_ft_trap_rob_tag_o(vme_trap_tag),
-      .vme_ft_trap_rspar_o(vme_trap_rspar),
+      .vme_ft_err_valid_o(vme_ft_err_valid),
+      .vme_ft_err_rspar_o(vme_ft_err_rspar),
 `endif
       .rvv_idle(rvv_backend_idle),
       .rd_rob2rt_o(rd_rob2rt_o)
@@ -474,103 +467,38 @@ module RvvCore #(parameter N = 4,
 
 endmodule
 
-`ifdef RVVCORE_FT_TRAP_MERGE
-// Trap merge for RvvCore.trap_valid_o (04 §5.4): frontend traps, RVV FT
-// traps and VME FT traps share one output, one report per source per flush.
+`ifdef RVVCORE_FT_ON_ANY
+// Host-visible reason for an uncorrectable FT error (04 §5.4, 06 M1).
 //
-// Ages: anything in the backends (RVV, VME) is older than anything still in
-// the frontend, so a backend trap wins over a frontend trap on the same
-// cycle (the frontend one belongs to a younger instruction that the older
-// trap flushes). RVV FT wins over VME FT on the same cycle (04 §5.4).
-//
-// The VME trap is a one-cycle pulse from zvt_ft, which then waits for the
-// flush. A pulse that loses to an RVV FT trap is kept pending and sent on
-// the next cycle without one. Nothing else may suppress it: in particular a
-// trap that was already sent for another (younger) instruction must not,
-// because the RetirementBuffer takes traps in program order, so the younger
-// trap waits for the VME instruction, which never retires without its own
-// trap. A VME trap is sent at most once until the next flush; a pulse on
-// the flush cycle belongs to flushed work and is dropped.
-//
-// cause_o is the FT cause of the trap sent this cycle (0 for a frontend
-// trap or none): 1 RVV FT, 2 VME retries exhausted, 3 VME RS parity. A
-// deferred VME trap keeps its own cause with its tag. ft_cause_o holds the
-// first nonzero cause_o for the host status word; a later trap or a flush
-// does not change it, only reset clears it.
-module rvv_core_ft_trap_arb (
-  input  logic                      clk,
-  input  logic                      rstn,
-  input  logic                      flush,
-  input  logic                      fe_valid_i,
-  input  RVVInstruction             fe_data_i,
-  input  logic                      rvv_valid_i,
-  input  RVVInstruction             rvv_data_i,
-  input  logic                      vme_valid_i,
-  input  logic [`ROB_TAG_WIDTH-1:0] vme_tag_i,
-  input  logic                      vme_rspar_i,   // with vme_valid_i: 1 = RS parity
-  output logic                      trap_valid_o,
-  output RVVInstruction             trap_data_o,
-  output logic [1:0]                src_o,         // 0 none, 1 frontend, 2 rvv_ft, 3 vme_ft
-  output logic [1:0]                cause_o,       // 0 none/frontend, 1 rvv, 2 vme retry, 3 vme rspar
-  output logic [1:0]                ft_cause_o     // first nonzero cause_o since reset
+// The error sources pulse once per confirmed failure and carry no trap: the
+// scalar core is not told, does not flush, and keeps whatever it was doing.
+// cause is 1 for RVV retries exhausted, 2 for VME retries exhausted, 3 for
+// VME RS payload parity; RVV wins a cycle where both are valid. The host
+// reads it in the status word, and polling can be late: the first nonzero
+// cause is held until the core is reset, so a later error never overwrites
+// it and a normal flush does not clear it (it only cancels work that had not
+// failed yet, which therefore never reaches here).
+module rvv_core_ft_cause (
+  input  logic clk,
+  input  logic rstn,
+  input  logic rvv_err_i,      // RVV FT: retries exhausted, one-cycle pulse
+  input  logic vme_err_i,      // VME FT: retries exhausted or RS parity, pulse
+  input  logic vme_rspar_i,    // with vme_err_i: 1 = RS parity, 0 = retries
+  output logic [1:0] ft_cause_o // first nonzero cause since reset
 );
-  logic                      vme_pend;   // pulse seen, not yet sent
-  logic [`ROB_TAG_WIDTH-1:0] vme_pend_tag;
-  logic                      vme_pend_rspar;
-  logic                      vme_rspar;
-  logic                      vme_sent;   // sent since the last flush
-  logic                      vme_req, vme_go;
-  logic [`ROB_TAG_WIDTH-1:0] vme_tag;
-  RVVInstruction             vme_data;
-
-  assign vme_req = (vme_valid_i || vme_pend) && !vme_sent && !flush;
-  assign vme_go  = vme_req && !rvv_valid_i;
-  assign vme_tag   = vme_pend ? vme_pend_tag   : vme_tag_i;
-  assign vme_rspar = vme_pend ? vme_pend_rspar : vme_rspar_i;
-
-  always_ff @(posedge clk or negedge rstn) begin
-    if (!rstn) begin
-      vme_pend       <= 1'b0;
-      vme_pend_tag   <= '0;
-      vme_pend_rspar <= 1'b0;
-      vme_sent       <= 1'b0;
-    end else if (flush) begin
-      vme_pend     <= 1'b0;
-      vme_sent     <= 1'b0;
-    end else begin
-      vme_pend       <= vme_req && !vme_go;
-      vme_pend_tag   <= vme_tag;
-      vme_pend_rspar <= vme_rspar;
-      vme_sent       <= vme_sent || vme_go;
-    end
-  end
-
-  // VME sentinel: opcode STORE with all bits set, mtval = 0xFFFF_FFA7
-  // (RVV FT uses LOAD, 0xFFFF_FF87), so the host can tell the source.
-  always_comb begin
-    vme_data         = '0;
-    vme_data.rob_tag = vme_tag;
-    vme_data.pc      = '0;
-    vme_data.opcode  = STORE;
-    vme_data.bits    = '1;
-  end
-
-  assign trap_valid_o = rvv_valid_i | vme_go | fe_valid_i;
-  assign trap_data_o  = rvv_valid_i ? rvv_data_i :
-                        vme_go      ? vme_data   : fe_data_i;
-  assign src_o        = rvv_valid_i ? 2'd2 : vme_go ? 2'd3 : fe_valid_i ? 2'd1 : 2'd0;
-  assign cause_o      = rvv_valid_i ? 2'd1 :
-                        vme_go      ? (vme_rspar ? 2'd3 : 2'd2) : 2'd0;
+  logic [1:0] cause;
+  assign cause = rvv_err_i ? 2'd1 : vme_err_i ? (vme_rspar_i ? 2'd3 : 2'd2) : 2'd0;
 
   logic [1:0] ft_cause_q;
   always_ff @(posedge clk or negedge rstn) begin
-    if (!rstn)                    ft_cause_q <= 2'd0;
-    else if (ft_cause_q == 2'd0)  ft_cause_q <= cause_o;
+    if (!rstn)                   ft_cause_q <= 2'd0;
+    else if (ft_cause_q == 2'd0) ft_cause_q <= cause;
   end
   assign ft_cause_o = ft_cause_q;
 endmodule
 `endif
 
-`ifdef RVVCORE_FT_TRAP_MERGE
-`undef RVVCORE_FT_TRAP_MERGE
+`ifdef RVVCORE_FT_ON_ANY
+`undef RVVCORE_FT_ON_ANY
 `endif
+

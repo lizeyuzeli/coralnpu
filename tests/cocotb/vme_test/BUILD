@@ -767,11 +767,12 @@ coralflow_test(
     ("trap", "vme_ft_inj_trap_test"),
 ]]
 
-# RvvCore's FT trap merge at module level (rvv_core_ft_trap_arb): every
-# order and same-cycle collision of frontend / RVV FT / VME FT traps,
-# directed and random, checked per cycle.
+# RvvCore's FT cause latch at module level (rvv_core_ft_cause): which source
+# wins a same-cycle collision, the code of each source, that the first cause
+# is held and that only reset clears it, directed and random, checked every
+# cycle.
 verilator_cocotb_model(
-    name = "rvv_core_ft_trap_arb_model",
+    name = "rvv_core_ft_cause_model",
     cflags = VERILATOR_BUILD_ARGS + [
         "-DZVT_ON",
         "-DZVTBF16FMM_ON",
@@ -779,36 +780,35 @@ verilator_cocotb_model(
         "-DVME_FT_ON",
         "-DRVV_FT_ON",
     ],
-    hdl_toplevel = "rvv_core_ft_trap_arb_wrapper",
+    hdl_toplevel = "rvv_core_ft_cause_wrapper",
     trace = False,
     verilog_sources = [
         "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
-        ":rvv_core_ft_trap_arb_wrapper.sv",
+        ":rvv_core_ft_cause_wrapper.sv",
     ],
-    vlt_tpl = ":rvv_core_ft_trap_arb.vlt",
+    vlt_tpl = ":rvv_core_ft_cause.vlt",
     deps = [],
 )
 
 cocotb_test_suite(
-    name = "rvv_core_ft_trap_arb_test",
+    name = "rvv_core_ft_cause_test",
     simulators = ["verilator"],
     testcases = [
-        "trap_arb_directed_test",
-        "trap_arb_cause_test",
-        "trap_arb_random_test",
+        "ft_cause_directed_test",
+        "ft_cause_random_test",
     ],
     testcases_vname = "",
     tests_kwargs = {
-        "hdl_toplevel": "rvv_core_ft_trap_arb_wrapper",
+        "hdl_toplevel": "rvv_core_ft_cause_wrapper",
         "waves": False,
         "seed": "42",
-        "test_module": ["rvv_core_ft_trap_arb_test.py"],
+        "test_module": ["rvv_core_ft_cause_test.py"],
         "deps": [
             "@bazel_tools//tools/python/runfiles",
         ],
         "size": "medium",
     },
-    verilator_model = ":rvv_core_ft_trap_arb_model",
+    verilator_model = ":rvv_core_ft_cause_model",
 )
 
 # --- 05 M7: RS payload parity (VME_FT_RSPAR_ON, 04 §4.2 part 2) ---

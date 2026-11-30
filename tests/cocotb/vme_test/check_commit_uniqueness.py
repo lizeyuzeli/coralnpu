@@ -121,7 +121,8 @@ class Trace:
         self.injects = []
         self.drains = []
         self.rollbacks = []
-        self.traps = []
+        self.traps = []      # zvt_ft's uncorrectable-error reports
+        self.errs = []       # RvvCore's host-visible reports ([VME_FT_ERR])
         self.l1_traps = []
         self.mismatches = []
         self.flushes = []
@@ -267,6 +268,9 @@ class Trace:
 
     def _on_VME_FT_TRAP(self, time, n, f, raw):
         self.traps.append((time, f, raw))
+
+    def _on_VME_FT_ERR(self, time, n, f, raw):
+        self.errs.append((time, f, raw))
 
     def _on_VME_FT_L1_TRAP(self, time, n, f, raw):
         self.l1_traps.append((time, f, raw))

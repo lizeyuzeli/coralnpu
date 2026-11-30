@@ -29,15 +29,13 @@ module zvt (
 `ifdef VME_FT_ON
   ftRel,
   ftRollback,
-  vmeFtTrap,
-  vmeFtTrapTag,
-  vmeFtTrapRspar,
+  vmeFtErr,
+  vmeFtErrRspar,
 `ifdef VME_FT_RSPAR_ON
   ftRsWide,
   ftRsParErr,
   ftRsParBlk,
   ftRsParTrap,
-  ftRsParTag,
 `endif
 `ifdef VME_FT_INJECT_ON
   ftG0Strobe,
@@ -79,23 +77,21 @@ module zvt (
   // passed its check (free its entries), or rewind the issue view
   output logic                      ftRel;
   output logic                      ftRollback;
-  // retries exhausted: one-cycle pulse with the failing instruction's rob_tag
-  output logic                      vmeFtTrap;
-  output logic [`ROB_TAG_WIDTH-1:0] vmeFtTrapTag;
-  // with vmeFtTrap: 1 = RS payload parity, 0 = retries exhausted
-  output logic                      vmeFtTrapRspar;
+  // uncorrectable error: one-cycle pulse for the host status word
+  output logic                      vmeFtErr;
+  // with vmeFtErr: 1 = RS payload parity, 0 = retries exhausted
+  output logic                      vmeFtErrRspar;
 `ifdef VME_FT_RSPAR_ON
   // RS payload parity (zvt_ft_rs, 04 §4.2 part 2). uopVld already has the
-  // block applied (the RS's issue_go); the rest is for the trap and logs.
+  // block applied (the RS's issue_go); the rest is for the report and logs.
   //   ftRsWide    lane 0's instruction reads all lanes: the PE decode below,
   //               the same as zvt_ctrl's isPe, on the data alone (not on
   //               uopVld, which the RS derives from this)
-  //   ftRsParTrap the failing entry is the oldest: trap with ftRsParTag
+  //   ftRsParTrap the failing entry is the oldest: report it now
   output logic                      ftRsWide;
   input  logic [`ZVT_LMUL-1:0]      ftRsParErr;
   input  logic                      ftRsParBlk;
   input  logic                      ftRsParTrap;
-  input  logic [`ROB_TAG_WIDTH-1:0] ftRsParTag;
 `endif
 `ifdef VME_FT_INJECT_ON
   output logic                      ftG0Strobe;   // g0p0 accepted (RS injection)
@@ -184,7 +180,6 @@ module zvt (
   logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_MT)-1:0]      ft_mt_mt;
   logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][$clog2(`NUM_SUBTILE)-1:0] ft_mt_sub;
   logic [`NUM_BLK-1:0][`NUM_BLKPORT-1:0][`SUBTILE_SIZE*8-1:0]      ft_mt_data;
-  logic [`ROB_TAG_WIDTH-1:0]                                       ft_pass_tag;
   logic [`PC_WIDTH-1:0]                                            ft_pass_pc;
   logic [$clog2(`NUM_MT)-1:0]                                      ft_pass_tile;
   logic                                                            ft_mismatch;
@@ -737,7 +732,6 @@ module zvt (
     .ft_fpexp_o     (fpexp),
     .ft_fpexp_rdy_i (fpexpRdy),
     .ft_pass_o      (ft_pass),
-    .pass_tag_o     (ft_pass_tag),
     .pass_pc_o      (ft_pass_pc),
     .pass_tile_o    (ft_pass_tile),
     .stop_o         (ft_stop),
@@ -747,11 +741,9 @@ module zvt (
     .ft_mismatch_o  (ft_mismatch),
   `ifdef VME_FT_RSPAR_ON
     .rs_par_trap_i  (ftRsParTrap),
-    .rs_par_tag_i   (ftRsParTag),
   `endif
-    .ft_trap_o      (vmeFtTrap),
-    .ft_trap_tag_o  (vmeFtTrapTag),
-    .ft_trap_rspar_o(vmeFtTrapRspar)
+    .ft_err_o       (vmeFtErr),
+    .ft_err_rspar_o (vmeFtErrRspar)
   );
 
 `ifdef VME_FT_RSPAR_ON
@@ -896,7 +888,7 @@ module zvt (
       // (att=0 and g0p0 is the first issue), else the misc read of lane 0.
       if ((ftRsParBlk && !(rspar_blk_q && (ftRsParErr == rspar_err_q))) ||
           (ftRsParTrap && (u_zvt_ft.state != 2'd3)))
-        rt_tr($sformatf("[VME_FT_RSPAR] %0t cyc=%0d lanes=%b wide=%0d off=%0d read=%s att=%0d lane0_tag=%0d tag_copy=%0d trap_req=%0d ft_state=%0d",
+        rt_tr($sformatf("[VME_FT_RSPAR] %0t cyc=%0d lanes=%b wide=%0d off=%0d read=%s att=%0d lane0_tag=%0d err_req=%0d ft_state=%0d",
                         $time, u_zvt_ft.cyc, ftRsParErr, ftRsWide, 4*int'(ftInflight),
                         ftRsWide ? $sformatf("g%0dp%0d", zvtPeArray.cnt, zvtPeArray.pass) : "misc",
                         // g0p0 starts an attempt (the next one if the slot issued before);
@@ -904,7 +896,7 @@ module zvt (
                         ((zvtPeArray.cnt == 0) && !zvtPeArray.pass)
                           ? (u_zvt_ft.s_known[zvtPeArray.ftSlotCnt] ? int'(u_zvt_ft.s_att[zvtPeArray.ftSlotCnt]) + 1 : 0)
                           : int'(u_zvt_ft.s_att[zvtPeArray.ftSlotCnt]),
-                        uop[0].rob_tag, ftRsParTag, ftRsParTrap, u_zvt_ft.state));
+                        uop[0].rob_tag, ftRsParTrap, u_zvt_ft.state));
       if (ftRsParBlk && (|uopVld))
         $error("zvt: RS view presented while its parity fails");
     `endif

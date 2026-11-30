@@ -81,25 +81,23 @@ module rvv_backend
     rd_valid_rob2rt_o,
     rd_rob2rt_o,
 `ifdef RVV_FT_ON
-    ft_trap_valid_o,
-    ft_trap_data_o,
+    ft_err_valid_o,
 `endif
 `ifdef VME_FT_ON
-    vme_ft_trap_valid_o,
-    vme_ft_trap_rob_tag_o,
-    vme_ft_trap_rspar_o,
+    vme_ft_err_valid_o,
+    vme_ft_err_rspar_o,
 `endif
 
     rvv_idle
 );
 `ifdef RVV_FT_ON
-    output  logic                                 ft_trap_valid_o;
-    output  RVVInstruction                        ft_trap_data_o;
+    // RVV FT retries exhausted: one-cycle report, no trap
+    output  logic                                 ft_err_valid_o;
 `endif
 `ifdef VME_FT_ON
-    output  logic                                 vme_ft_trap_valid_o;
-    output  logic [`ROB_TAG_WIDTH-1:0]            vme_ft_trap_rob_tag_o;
-    output  logic                                 vme_ft_trap_rspar_o;    // 1 = RS parity, 0 = retries
+    // VME FT retries exhausted or RS payload parity: one-cycle report
+    output  logic                                 vme_ft_err_valid_o;
+    output  logic                                 vme_ft_err_rspar_o;    // 1 = RS parity, 0 = retries
 `endif
 // global signal
     input   logic                                 clk;
@@ -857,24 +855,18 @@ module rvv_backend
     logic                   zvt_rs_pe_pop;
     logic                   zvt_ft_rel;
     logic                   zvt_ft_rollback;
-    logic                   vme_ft_trap;
-    logic [`ROB_TAG_WIDTH-1:0] vme_ft_trap_tag;
-    logic                   vme_ft_trap_rspar;
+    logic                   vme_ft_err;
+    logic                   vme_ft_err_rspar;
 
     assign zvt_rs_pe_pop = &pop_zvt2rs;
 
   `ifdef VME_FT_RSPAR_ON
     // RS payload parity (04 §4.2 part 2): zvt says whether lane 0 reads all
     // lanes, takes the view only through issue_go, and turns par_trap into
-    // the VME FT trap with par_tag.
+    // the VME FT error report.
     logic [`ZVT_LMUL-1:0]          uop_go_rs2zvt;
     logic [`ZVT_LMUL-1:0]          zvt_rs_par_err;
     logic                          zvt_rs_wide, zvt_rs_par_blk, zvt_rs_par_trap;
-    logic [`ROB_TAG_WIDTH-1:0]     zvt_rs_par_tag;
-    logic [`NUM_DP_UOP-1:0][`ROB_TAG_WIDTH-1:0] rs_tag_dp2zvt;
-    for (genvar k = 0; k < `NUM_DP_UOP; k++) begin : g_rs_tag
-      assign rs_tag_dp2zvt[k] = rs_dp2zvt[k].rob_tag;
-    end
   `endif
 
   `ifdef VME_FT_INJECT_ON
@@ -979,8 +971,7 @@ module rvv_backend
         .T              (ZVT_RS_t),
         .M              (`NUM_DP_UOP),
         .N              (`ZVT_LMUL),
-        .DEPTH          (`VME_FT_RS_DEPTH),
-        .TW             (`ROB_TAG_WIDTH)
+        .DEPTH          (`VME_FT_RS_DEPTH)
     ) u_zvt_rs (
         .clk            (clk),
         .rst_n          (rst_n),
@@ -997,13 +988,11 @@ module rvv_backend
         .clear          (trap_flush_rvv)
       `ifdef VME_FT_RSPAR_ON
         ,
-        .datain_tag     (rs_tag_dp2zvt),
         .wide           (zvt_rs_wide),
         .issue_go       (uop_go_rs2zvt),
         .par_err        (zvt_rs_par_err),
         .par_blk        (zvt_rs_par_blk),
-        .par_trap       (zvt_rs_par_trap),
-        .par_tag        (zvt_rs_par_tag)
+        .par_trap       (zvt_rs_par_trap)
       `endif
       `ifdef VME_FT_INJECT_ON
         ,
@@ -1012,8 +1001,7 @@ module rvv_backend
         .inj_head       (1'b0),
         .inj_lane       ($clog2(`VME_FT_RS_DEPTH)'(rs_inj_lane)),
         .inj_mask       (rs_inj_mask),
-        .inj_pmask      ('0),
-        .inj_tmask      ('0)
+        .inj_pmask      ('0)
       `endif
     );
 
@@ -1336,15 +1324,13 @@ module rvv_backend
     `ifdef VME_FT_ON
       .ftRel                        (zvt_ft_rel),
       .ftRollback                   (zvt_ft_rollback),
-      .vmeFtTrap                    (vme_ft_trap),
-      .vmeFtTrapTag                 (vme_ft_trap_tag),
-      .vmeFtTrapRspar               (vme_ft_trap_rspar),
+      .vmeFtErr                     (vme_ft_err),
+      .vmeFtErrRspar                (vme_ft_err_rspar),
     `ifdef VME_FT_RSPAR_ON
       .ftRsWide                     (zvt_rs_wide),
       .ftRsParErr                   (zvt_rs_par_err),
       .ftRsParBlk                   (zvt_rs_par_blk),
       .ftRsParTrap                  (zvt_rs_par_trap),
-      .ftRsParTag                   (zvt_rs_par_tag),
     `endif
     `ifdef VME_FT_INJECT_ON
       .ftG0Strobe                   (zvt_ft_g0),
@@ -1355,11 +1341,10 @@ module rvv_backend
     );
 
   `ifdef VME_FT_ON
-    // VME FT trap (retries exhausted or RS parity), merged into trap_valid_o
-    // in RvvCore
-    assign vme_ft_trap_valid_o   = vme_ft_trap;
-    assign vme_ft_trap_rob_tag_o = vme_ft_trap_tag;
-    assign vme_ft_trap_rspar_o   = vme_ft_trap_rspar;
+    // VME FT error report (retries exhausted or RS parity); the host reads
+    // it in the status word, nothing traps.
+    assign vme_ft_err_valid_o = vme_ft_err;
+    assign vme_ft_err_rspar_o = vme_ft_err_rspar;
   `endif
    `endif
 
@@ -1524,8 +1509,7 @@ module rvv_backend
         .res_arb2ft       (res_arb2rob),
         .res_valid_ft2rob (res_valid_ft2rob),
         .res_ft2rob       (res_ft2rob),
-        .trap_valid_o     (ft_trap_valid_o),
-        .trap_data_o      (ft_trap_data_o)
+        .err_valid_o      (ft_err_valid_o)
     );
 `endif
 

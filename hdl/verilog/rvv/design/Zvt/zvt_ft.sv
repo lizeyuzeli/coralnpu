@@ -31,10 +31,11 @@
 // its done mask kept, and everything younger is redone from scratch (younger
 // instructions never commit, so they have nothing to keep). The
 // VME_FT_RETRY_MAX-th consecutive failure of the same head (04 §4.1 part 4,
-// §5.2) reports a trap with the head's rob_tag instead of a rollback, and
-// issue stays stopped until flush: with the default 3, two failures roll back
-// and the third traps, so at most 3 attempts are issued. RETRY_MAX=0 (detect
-// only) traps on the first failure, like 1.
+// §5.2) is not rolled back: it pulses ft_err_o for the host status word
+// (ft_cause) and issue stays stopped until reset, so the failed instruction
+// is never redone and never reported twice. With the default 3, two failures
+// roll back and the third is reported, so at most 3 attempts are issued.
+// RETRY_MAX=0 (detect only) reports the first failure, like 1.
 //
 // Recovery starts at the head's first failing compare rather than waiting
 // for its last one: nothing younger can have written the tile, and the
@@ -90,28 +91,26 @@ module zvt_ft #(
 
   // head fully checked this cycle: release its RS entries and retire it
   output logic                          ft_pass_o,
-  output logic [`ROB_TAG_WIDTH-1:0]     pass_tag_o,
   output logic [`PC_WIDTH-1:0]          pass_pc_o,
   output logic [$clog2(`NUM_MT)-1:0]    pass_tile_o,
 
   // control
-  output logic        stop_o,         // stop PE issue: draining or trapped
+  output logic        stop_o,         // stop PE issue: draining or failed
   output logic        rollback_o,     // rewind RS view and array counters
   output logic [1:0]  head_slot_o,    // slot the array restarts from
   output logic        busy_o,         // unchecked PE work or a pending write
   output logic        ft_mismatch_o,  // a check failed this cycle
 `ifdef VME_FT_RSPAR_ON
-  // RS payload parity failed on the oldest RS entry (zvt_ft_rs par_trap):
-  // trap with its rob_tag (the RS's copy), whatever this unit is doing.
-  // Nothing older is unchecked, so this is the only trap that can be due.
+  // RS payload parity failed on the oldest RS entry (zvt_ft_rs par_trap).
+  // Nothing older is unchecked, so this is the only error that can be due.
   input  logic                      rs_par_trap_i,
-  input  logic [`ROB_TAG_WIDTH-1:0] rs_par_tag_i,
 `endif
-  output logic                      ft_trap_o,      // one-cycle pulse
-  output logic [`ROB_TAG_WIDTH-1:0] ft_trap_tag_o,
-  // Cause of ft_trap_o, valid with it: 1 = RS payload parity, 0 = retries
-  // exhausted. Feeds the host-visible ft_cause (RvvCore).
-  output logic                      ft_trap_rspar_o
+  // Uncorrectable error, one-cycle pulse. Not a trap: the host reads the
+  // cause in the status word (RvvCore's ft_cause) and issue stays stopped
+  // until reset. Cause of ft_err_o, valid with it: 1 = RS payload parity,
+  // 0 = retries exhausted.
+  output logic                      ft_err_o,
+  output logic                      ft_err_rspar_o
 );
 
   localparam int NB  = `NUM_BLK;
@@ -134,7 +133,11 @@ module zvt_ft #(
   logic [NS-1:0]                 s_act;    // issued in the current attempt, not yet passed
   logic [NS-1:0]                 s_known;  // issued at least once since it was allocated
   logic [NS-1:0][NB-1:0][CW-1:0] s_exp;
+`ifndef SYNTHESIS
+  // rob_tag of each slot, for the [VME_FT_*] trace only: nothing in the
+  // commit, replay or report path reads it.
   logic [NS-1:0][TW-1:0]         s_tag;
+`endif
   logic [NS-1:0][`PC_WIDTH-1:0]  s_pc;
   logic [NS-1:0][MTW-1:0]        s_tile;
   logic [NS-1:0][7:0]            s_att;    // attempt number, for the logs
@@ -152,10 +155,10 @@ module zvt_ft #(
   assign head_slot_o = h;
 
   typedef enum logic [1:0] {
-    FT_IDLE     = 2'd0,
-    FT_DRAIN    = 2'd1,
+    FT_IDLE   = 2'd0,
+    FT_DRAIN  = 2'd1,
     FT_ROLLBACK = 2'd2,
-    FT_TRAP     = 2'd3
+    FT_FAILED = 2'd3     // out of retries or bad RS payload: issue stays stopped
   } ft_state_t;
   ft_state_t state;
   logic [7:0] drain_cnt;
@@ -304,7 +307,6 @@ module zvt_ft #(
   // retire or start a retire record
   assign ft_pass_o     = pass_now && !flush;
   assign ft_mismatch_o = fail_now;
-  assign pass_tag_o    = s_tag[h];
   assign pass_pc_o     = s_pc[h];
   assign pass_tile_o   = s_tile[h];
 
@@ -439,10 +441,16 @@ module zvt_ft #(
       s_act   <= '0;
       s_known <= '0;
       s_att   <= '0;
+`ifndef SYNTHESIS
+      s_tag   <= '0;
+`endif
     end else if (flush) begin
       s_act   <= '0;
       s_known <= '0;
       s_att   <= '0;
+`ifndef SYNTHESIS
+      s_tag   <= '0;
+`endif
     end else begin
       if (rollback_o) s_act <= '0;
       if (pass_now) begin
@@ -453,7 +461,9 @@ module zvt_ft #(
         s_act[iss_slot_i]   <= 1'b1;
         s_known[iss_slot_i] <= 1'b1;
         s_exp[iss_slot_i]   <= iss_exp_i;
+`ifndef SYNTHESIS
         s_tag[iss_slot_i]   <= iss_tag_i;
+`endif
         s_pc[iss_slot_i]    <= iss_pc_i;
         s_tile[iss_slot_i]  <= iss_tile_i;
         s_att[iss_slot_i]   <= s_known[iss_slot_i] ? s_att[iss_slot_i] + 8'd1 : 8'd0;
@@ -475,24 +485,22 @@ module zvt_ft #(
       drain_cnt  <= '0;
       retry_cnt  <= '0;
       rollback_o <= 1'b0;
-      ft_trap_o  <= 1'b0;
-      ft_trap_tag_o <= '0;
-      ft_trap_rspar_o <= 1'b0;
+      ft_err_o   <= 1'b0;
+      ft_err_rspar_o <= 1'b0;
     end else if (flush) begin
       state      <= FT_IDLE;
       drain_cnt  <= '0;
       retry_cnt  <= '0;
       rollback_o <= 1'b0;
-      ft_trap_o  <= 1'b0;
+      ft_err_o   <= 1'b0;
     end else begin
       rollback_o <= 1'b0;
-      ft_trap_o  <= 1'b0;
+      ft_err_o   <= 1'b0;
     `ifdef VME_FT_RSPAR_ON
-      if (rs_par_trap_i && (state != FT_TRAP)) begin
-        state         <= FT_TRAP;
-        ft_trap_o     <= 1'b1;
-        ft_trap_tag_o <= rs_par_tag_i;
-        ft_trap_rspar_o <= 1'b1;
+      if (rs_par_trap_i && (state != FT_FAILED)) begin
+        state           <= FT_FAILED;
+        ft_err_o        <= 1'b1;
+        ft_err_rspar_o  <= 1'b1;
       end else
     `endif
       case (state)
@@ -512,10 +520,9 @@ module zvt_ft #(
               state      <= FT_ROLLBACK;
               rollback_o <= 1'b1;
             end else begin
-              state         <= FT_TRAP;
-              ft_trap_o     <= 1'b1;
-              ft_trap_tag_o <= s_tag[h];
-              ft_trap_rspar_o <= 1'b0;
+              state           <= FT_FAILED;
+              ft_err_o        <= 1'b1;
+              ft_err_rspar_o  <= 1'b0;
             end
           end
         end
@@ -523,7 +530,7 @@ module zvt_ft #(
           retry_cnt <= retry_cnt + 1'b1;
           state     <= FT_IDLE;
         end
-        default: ;  // FT_TRAP: issue stays stopped until flush
+        default: ;  // FT_FAILED: issue stays stopped until reset
       endcase
     end
   end
@@ -689,7 +696,7 @@ module zvt_ft #(
   always_ff @(posedge clk or negedge rst_n)
     if (!rst_n) trap_rspar_q <= 1'b0;
   `ifdef VME_FT_RSPAR_ON
-    else trap_rspar_q <= !flush && rs_par_trap_i && (state != FT_TRAP);
+    else trap_rspar_q <= !flush && rs_par_trap_i && (state != FT_FAILED);
   `else
     else trap_rspar_q <= 1'b0;
   `endif
@@ -726,8 +733,8 @@ module zvt_ft #(
       if (rollback_o)
         tr($sformatf("[VME_FT_ROLLBACK] %0t cyc=%0d head_tag=%0d head_slot=%0d retry=%0d squashed_slots=%b",
                      $time, cyc, s_tag[h], h, retry_cnt, s_act & ~(NS'(1) << h)));
-      if (ft_trap_o)
-        tr($sformatf("[VME_FT_TRAP] %0t cyc=%0d tag=%0d retry=%0d cause=%s", $time, cyc, ft_trap_tag_o, retry_cnt,
+      if (ft_err_o)
+        tr($sformatf("[VME_FT_TRAP] %0t cyc=%0d tag=%0d retry=%0d cause=%s", $time, cyc, s_tag[h], retry_cnt,
                      trap_rspar_q ? "rspar" : "retry"));
       // the actual checked write into zvt_mt, attributed to its instruction
       if (commit_vld)
@@ -753,7 +760,7 @@ module zvt_ft #(
       st_inject       <= st_inject + 64'(inj_fire);
       st_commit_bytes <= st_commit_bytes + 4*$countones(cm);
       st_rollback     <= st_rollback + 64'(rollback_o);
-      st_trap         <= st_trap + 64'(ft_trap_o);
+      st_trap         <= st_trap + 64'(ft_err_o);
     end
   end
   always_ff @(posedge clk)
