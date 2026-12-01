@@ -25,3 +25,16 @@ Each run writes `runs/<config>-<commit>/` (ignored by git): `run_info.txt`
 (commit, RTL and netlist SHA256, defines, corner, times), `out/`
 (`_mapped.v`, `.ddc`, `.svf`, `.sdc`, `.sdf`, `_fi_candidates.tsv`) and
 `rpt/` (area, timing, power, QoR, hierarchy, DC log).
+
+## Gate-level simulation
+
+`BUILD` here exposes the frozen netlists (`runs/{base,ftprod}-b2f62229`) to
+Bazel; each is copied only if its SHA-256 is the frozen value. The VCS
+models and tests are in `tests/cocotb/fi/` (zero delay, local standard-cell
+and SRAM Verilog models, SRAM pin checks on):
+
+```bash
+bazel test --config=vcs --test_timeout=36000 //tests/cocotb/fi:vme_gls_base_vcs
+bazel test --config=vcs --test_timeout=36000 //tests/cocotb/fi:vme_gls_ftprod_vcs
+bazel test --config=vcs --test_timeout=36000 //tests/cocotb/fi:vme_gls_ftprod_rspar_vcs
+```
