@@ -367,7 +367,10 @@ def main(argv=None):
     ap.add_argument("--expect-sha256", default=None)
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--per-stratum", type=int, default=1,
-                    help="faults per (domain, fault model) stratum")
+                    help="faults per (stratum, fault model) stratum")
+    ap.add_argument("--n-per-stratum", default=None,
+                    help='JSON {"<stratum>:<SEU|SET>": n} overriding --per-stratum for '
+                         'those strata; n = 0 leaves a stratum out of the list')
     ap.add_argument("--window-cycles", type=int, required=True,
                     help="fault-free cycles from start of execution to halt")
     ap.add_argument("--clock-ps", type=int, required=True,
@@ -444,6 +447,11 @@ def main(argv=None):
     # sample
     rng = np.random.default_rng(args.seed)
     wmin, wmax = (int(x) for x in args.set_width_ps.split(","))
+    n_over = json.loads(args.n_per_stratum) if args.n_per_stratum else {}
+    known = {f"{k}:{'SEU' if c == 'seq' else 'SET'}" for k, c in strata}
+    bad = sorted(set(n_over) - known)
+    if bad:
+        sys.exit(f"--n-per-stratum: unknown strata {bad}; known {sorted(known)}")
     faults = []
     keys = sorted({k for k, _ in strata}, key=lambda k: (DOMAIN_KEYS.index(k.split("/")[0]), k))
     for stratum in keys:
@@ -451,9 +459,11 @@ def main(argv=None):
             cells = strata.get((stratum, cls))
             if not cells:
                 continue
+            n_h = int(n_over.get(f"{stratum}:{model}", args.per_stratum))
+            if n_h <= 0:
+                continue
             area = np.array([a for _, _, a in cells])
-            pick = rng.choice(len(cells), size=args.per_stratum, replace=True,
-                              p=area / area.sum())
+            pick = rng.choice(len(cells), size=n_h, replace=True, p=area / area.sum())
             for k in pick:
                 path, ref, a = cells[int(k)]
                 u = float(rng.random())
@@ -498,7 +508,8 @@ def main(argv=None):
 
     summary = dict(
         netlist=args.netlist, cfg=args.cfg, sha256=sha, liberty=args.liberty,
-        seed=args.seed, per_stratum=args.per_stratum, window_cycles=args.window_cycles,
+        seed=args.seed, per_stratum=args.per_stratum, n_per_stratum=n_over,
+        window_cycles=args.window_cycles,
         workload=args.workload, strata_mode=args.strata,
         clock_ps=args.clock_ps, set_width_ps=[wmin, wmax], n_faults=len(faults),
         modules=len(mods), lib_cells=len(lib), non_liberty_refs=nonlib,
