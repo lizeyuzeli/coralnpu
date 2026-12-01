@@ -23,8 +23,21 @@
 #   bazel test --config=vcs --test_timeout=36000 //tests/cocotb/fi:vme_gls_base_vcs
 #   bazel test --config=vcs --test_timeout=36000 //tests/cocotb/fi:vme_gls_ftprod_vcs
 #   bazel test --config=vcs --test_timeout=36000 //tests/cocotb/fi:vme_gls_ftprod_rspar_vcs
+#
+# 06 M4 fault injection (see the section below and fi_trial.py):
+#   bazel test --config=vcs --test_timeout=36000 //tests/cocotb/fi:fi_golden_{base,ftprod}_vcs
+#   bazel test --config=vcs --test_timeout=36000 //tests/cocotb/fi:fi_entry_{base,ftprod}_vcs
+#   bazel test --config=vcs --test_timeout=36000 //tests/cocotb/fi:fi_case_<name>_vcs
+#   bazel test //tests/cocotb/fi:fi_classify_test
+#   bazel build //tests/cocotb/fi:fi_pilot_faults_{base,ftprod}
+#   bazel build --config=vcs //tests/cocotb/fi:fi_trial_{base,ftprod}_vcs
+#   python3 tests/cocotb/fi/fi_campaign.py \
+#       --runner bazel-bin/tests/cocotb/fi/fi_trial_base_vcs_cocotb_runner.sh \
+#       --faults bazel-bin/tests/cocotb/fi/fi_pilot_faults_base.csv \
+#       --out OUT --jobs 8 --tmp /dev/shm/fi_work
 
 load("@coralnpu_hw//third_party/python:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("//rules:coco_tb.bzl", "vcs_cocotb_model")
 load("//rules:coralflow_test.bzl", "coralflow_test")
 load("//tests/cocotb:build_defs.bzl", "VCS_BUILD_ARGS")
@@ -116,3 +129,133 @@ coralflow_test(
     vcs_model = ":vme_gls_ftprod_model",
     deps = GLS_DEPS,
 )
+
+# ---------------------------------------------------------------------------
+# 06 M4: gate-level fault-injection framework (pilot)
+# ---------------------------------------------------------------------------
+# fi_trial.py + fi_lib.py: one fault per simulator process, on the same two
+# models as above (compiled once by Bazel, reused by every fault).
+#   fi_golden_<cfg>   fault-free trial of the pilot workload (entry check 1)
+#   fi_trial_<cfg>    one fault from $FI_FAULT (JSON row of a fault list);
+#                     fi_campaign.py runs this target's runner once per fault
+# Fault lists come from fault_sampler.py (netlist + Liberty area, 06 domains).
+FI_DATA = GLS_DATA + [
+    "fi_classify.py",
+    "fi_lib.py",
+]
+
+[coralflow_test(
+    name = "fi_{}_{}".format(kind, cfg),
+    size = "enormous",
+    srcs = ["fi_trial.py"],
+    data = FI_DATA,
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    targets = ["vcs"],
+    test_args = GLS_TEST_ARGS + ["+FI_NETLIST=" + cfg],
+    testcases = [testcase],
+    vcs_model = ":vme_gls_{}_model".format(cfg),
+    deps = GLS_DEPS,
+) for cfg in ("base", "ftprod") for kind, testcase in (
+    ("golden", "fi_golden_test"),
+    ("trial", "fi_trial_test"),
+)]
+
+# Entry checks 2-4: SEU stored-state flip, SET release and phase/width pair.
+[coralflow_test(
+    name = "fi_entry_" + cfg,
+    size = "enormous",
+    srcs = ["fi_trial.py"],
+    data = FI_DATA,
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    targets = ["vcs"],
+    test_args = GLS_TEST_ARGS + ["+FI_NETLIST=" + cfg],
+    testcases = [
+        "fi_seu_entry_test",
+        "fi_set_pair_test",
+    ],
+    vcs_model = ":vme_gls_{}_model".format(cfg),
+    deps = GLS_DEPS,
+) for cfg in ("base", "ftprod")]
+
+# Directed classifier cases (fi_trial.py DIRECTED), one simulator process
+# each; every target passes only if the trial lands in the expected category.
+FI_CASES = {
+    "inject_fail_noop": "base",
+    "masked_seu_hold": "base",
+    "masked_set_between": "base",
+    "sdc_set_cover": "base",
+    "corrected_set_cover": "ftprod",
+    "detected_rs_tag": "ftprod",
+    "timeout_budget": "base",
+    "sim_fail_no_instance": "base",
+}
+
+[coralflow_test(
+    name = "fi_case_" + case,
+    size = "enormous",
+    srcs = ["fi_trial.py"],
+    data = FI_DATA,
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    targets = ["vcs"],
+    test_args = GLS_TEST_ARGS + [
+        "+FI_CASE=" + case,
+        "+FI_NETLIST=" + cfg,
+    ],
+    testcases = ["fi_trial_test"],
+    vcs_model = ":vme_gls_{}_model".format(cfg),
+    deps = GLS_DEPS,
+) for case, cfg in FI_CASES.items()]
+
+# The classification rules on constructed records (no simulator).
+py_test(
+    name = "fi_classify_test",
+    srcs = [
+        "fi_classify.py",
+        "fi_classify_test.py",
+    ],
+    imports = ["."],
+)
+
+# Fault lists: netlist (SHA-256 checked by the genrule it comes from) +
+# Liberty area -> 06 domains -> area-weighted, domain-stratified sample.
+py_binary(
+    name = "fault_sampler",
+    srcs = ["fault_sampler.py"],
+    deps = [requirement("numpy")],
+)
+
+TSMC12_STD_CELLS_LIB = "/home/tools/tech_lib/tsmc12/std/tcbn12ffcllbwp6t16p96cpd_120a/TSMCHOME/digital/Front_End/timing_power_noise/NLDM/tcbn12ffcllbwp6t16p96cpd_120a/tcbn12ffcllbwp6t16p96cpdffgnp0p88v0c.lib"
+
+# M4 pilot lists. window = fault-free cycles of the trial workload
+# (fi_golden_<cfg>), clock = the 1250 ps measured in the testbench.
+FI_PILOT = {
+    # cfg: (seed, faults per (domain, model) stratum, window cycles)
+    "base": (604, 3, 414),
+    "ftprod": (604, 3, 420),
+}
+
+[genrule(
+    name = "fi_pilot_faults_" + cfg,
+    srcs = ["//synthesis/vme_core_mini/tsmc12_ft:frozen/VmeCoreMiniAxi_{}_b2f62229.v".format(cfg)],
+    outs = [
+        "fi_pilot_faults_{}.csv".format(cfg),
+        "fi_pilot_universe_{}.csv".format(cfg),
+        "fi_pilot_summary_{}.json".format(cfg),
+    ],
+    cmd = ("$(location :fault_sampler) --netlist $< --liberty {lib} --cfg {cfg} " +
+           "--seed {seed} --per-stratum {n} --window-cycles {w} --clock-ps 1250 " +
+           "--set-width-ps 100,500 --out-faults $(location fi_pilot_faults_{cfg}.csv) " +
+           "--out-universe $(location fi_pilot_universe_{cfg}.csv) " +
+           "> $(location fi_pilot_summary_{cfg}.json)").format(
+        cfg = cfg,
+        lib = TSMC12_STD_CELLS_LIB,
+        n = n,
+        seed = seed,
+        w = w,
+    ),
+    tags = ["manual"],
+    tools = [":fault_sampler"],
+) for cfg, (seed, n, w) in FI_PILOT.items()]
