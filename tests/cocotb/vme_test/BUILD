@@ -22,6 +22,16 @@ load(
     "VERILATOR_BUILD_ARGS",
 )
 
+# Reused by the gate-level benches (06 M2/M3).
+exports_files(
+    [
+        "check_commit_uniqueness.py",
+        "vme_ft_overlap_bench.py",
+        "vme_test_bench.py",
+    ],
+    visibility = ["//tests/cocotb/fi:__pkg__"],
+)
+
 py_test(
     name = "check_commit_uniqueness_test",
     size = "small",
@@ -343,6 +353,7 @@ coralnpu_v2_binary(
     name = "vme_matmul_test",
     srcs = ["vme_matmul_test.cc"],
     hdrs = ["vme_test_utils.h"],
+    visibility = ["//tests/cocotb/fi:__pkg__"],
 )
 
 coralnpu_v2_binary(
@@ -465,6 +476,7 @@ coralnpu_v2_binary(
     name = "vme_ft_overlap_test",
     srcs = ["vme_ft_overlap_test.cc"],
     hdrs = ["vme_test_utils.h"],
+    visibility = ["//tests/cocotb/fi:__pkg__"],
 )
 
 VME_FT_TRACE_ARGS = ["+VME_FT_TRACE=vme_ft_trace.log"]
