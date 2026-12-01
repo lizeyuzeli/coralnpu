@@ -241,6 +241,16 @@ py_test(
     imports = ["."],
 )
 
+# 06 M5 accounting rules of fi_report.py on constructed batches.
+py_test(
+    name = "fi_report_test",
+    srcs = [
+        "fi_report.py",
+        "fi_report_test.py",
+    ],
+    imports = ["."],
+)
+
 # Fault lists: netlist (SHA-256 checked by the genrule it comes from) +
 # Liberty area -> 06 domains -> area-weighted, domain-stratified sample.
 py_binary(
@@ -384,3 +394,70 @@ FI_M5_TRIAL = {
     tags = ["manual"],
     tools = [":fault_sampler"],
 ) for (wl, cfg), (seed, n, w) in FI_M5_TRIAL.items()]
+
+# M5 round 1, tier B (06 M5-prep section 6, approved by the user): one fixed
+# seed per batch, distinct from the trial seed 605. Protected strata 200
+# faults per netlist, the FT-self strata that belong to the workload 100,
+# every other selected stratum 50. The RVV matmul lists draw only the
+# RVV-related strata (default 0, i.e. left out). Same sampler, window
+# definition and SET parameters as the trial.
+FI_M5_R1_VME = {
+    "vme_pe:SEU": 200,
+    "vme_pe:SET": 200,
+    "vme_read_net:SET": 200,
+    "vme_rs:SEU": 200,
+    "vme_rs:SET": 200,
+    "ft_self/vme:SEU": 100,
+    "ft_self/vme:SET": 100,
+    "ft_self/rvv:SEU": 100,
+    "ft_self/rvv:SET": 100,
+}
+
+FI_M5_R1_RVV = {
+    "rvv_veu:SEU": 200,
+    "rvv_veu:SET": 200,
+    "rvv_vrf:SEU": 50,
+    "rvv_vrf:SET": 50,
+    "other/rest:SEU": 50,
+    "other/rest:SET": 50,
+}
+
+FI_M5_R1_RVV_FT = dict(FI_M5_R1_RVV)
+
+FI_M5_R1_RVV_FT.update({
+    "ft_self/rvv:SEU": 100,
+    "ft_self/rvv:SET": 100,
+})
+
+FI_M5_R1 = {
+    # (workload, cfg): (seed, default per stratum, per-stratum overrides, window)
+    ("vme_gemm", "base"): (701, 50, {k: v for k, v in FI_M5_R1_VME.items() if not k.startswith("ft_self")}, 1288),
+    ("vme_gemm", "ftprod"): (702, 50, FI_M5_R1_VME, 1400),
+    ("rvv_mm", "base"): (703, 0, FI_M5_R1_RVV, 940),
+    ("rvv_mm", "ftprod"): (704, 0, FI_M5_R1_RVV_FT, 1053),
+}
+
+[genrule(
+    name = "fi_m5r1_faults_{}_{}".format(wl, cfg),
+    srcs = ["//synthesis/vme_core_mini/tsmc12_ft:frozen/VmeCoreMiniAxi_{}_b2f62229.v".format(cfg)],
+    outs = [
+        "fi_m5r1_faults_{}_{}.csv".format(wl, cfg),
+        "fi_m5r1_universe_{}_{}.csv".format(wl, cfg),
+        "fi_m5r1_summary_{}_{}.json".format(wl, cfg),
+    ],
+    cmd = ("$(location :fault_sampler) --netlist $< --liberty {lib} --cfg {cfg} " +
+           "--workload {wl} --strata m5 --seed {seed} --per-stratum {n} " +
+           "--window-cycles {w} --clock-ps 1250 --set-width-ps 100,500 " +
+           "--out-faults $(location fi_m5r1_faults_{wl}_{cfg}.csv) " +
+           "--out-universe $(location fi_m5r1_universe_{wl}_{cfg}.csv) ").format(
+        cfg = cfg,
+        lib = TSMC12_STD_CELLS_LIB,
+        n = n,
+        seed = seed,
+        w = w,
+        wl = wl,
+    ) + "--n-per-stratum '" + json.encode(over) + "' " +
+          "> $(location fi_m5r1_summary_{}_{}.json)".format(wl, cfg),
+    tags = ["manual"],
+    tools = [":fault_sampler"],
+) for (wl, cfg), (seed, n, over, w) in FI_M5_R1.items()]

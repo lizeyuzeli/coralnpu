@@ -31,10 +31,25 @@ logs/<id>.log, campaign.json (timing, host, commit, preflight). Before the
 list, the driver checks that the runner's runfiles hold this tree's trial
 modules and runs one fault-free trial that must reproduce the list's
 fault-free window (halt cycle count, output, status 0x1); it stops otherwise.
+
+Long runs (06 M5) are resumable and keep every attempt:
+  * a fault whose raw/<id>.json is final (written by the driver, has
+    "returncode") is never run again; re-invoking the same command on the
+    same OUT_DIR runs only the missing ids. An incomplete record (process
+    killed mid-run) is moved to attempts/ and the fault is run again.
+  * a process that died without a trial record (driver-level sim_fail) is
+    retried up to --retries times; the failed attempt is kept in attempts/
+    and listed in attempts.jsonl. A completed trial is never re-run,
+    whatever its category.
+  * progress.jsonl gets one line per finished fault, segments.jsonl one
+    line per driver invocation; an exclusive lock on OUT_DIR/.lock stops
+    two drivers from sharing a directory.
+  * --collect rebuilds results.csv/campaign.json from raw/ without running.
 """
 
 import argparse
 import csv
+import fcntl
 import hashlib
 import json
 import os
@@ -135,13 +150,15 @@ def run_one(row, runner, runfiles, out, keep_work, tmp_root):
             rec = json.load(fh)
     else:  # the process died before the trial wrote its record
         tail = open(log_path, errors="replace").read()[-2000:]
-        rec = dict(row, category="sim_fail", detected_and_timeout=False,
+        rec = dict(row, category="sim_fail", detected_and_timeout=False, driver_no_record=True,
                    sim_error=f"no result record; simulator exit {p.returncode}; log tail: {tail}")
     rec["process_wall_s"] = round(wall, 3)
     rec["returncode"] = p.returncode
     rec["log"] = os.path.relpath(log_path, out)
-    with open(rpath, "w") as fh:
+    tmp = rpath + ".tmp"
+    with open(tmp, "w") as fh:
         json.dump(rec, fh, indent=1, default=str)
+    os.replace(tmp, rpath)   # a final record (has "returncode") appears atomically
     return rec
 
 
@@ -177,6 +194,85 @@ def _git(here):
         return None
 
 
+def _final(path):
+    """The final record of a fault, or None (missing or incomplete)."""
+    try:
+        with open(path) as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return rec if "returncode" in rec and rec.get("category") else None
+
+
+def _jsonl(path, obj):
+    with open(path, "a") as fh:
+        fh.write(json.dumps(obj, default=str) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _archive(out, fid, reason):
+    """Move raw/<fid>.json and logs/<fid>.log (whatever exists) to
+    attempts/<fid>.aN.*; N counts the attempts already archived."""
+    adir = os.path.join(out, "attempts")
+    os.makedirs(adir, exist_ok=True)
+    n = 1
+    while any(os.path.exists(os.path.join(adir, f"{fid}.a{n}{ext}")) for ext in (".json", ".log")):
+        n += 1
+    moved = {}
+    for sub, ext in (("raw", ".json"), ("raw", ".json.tmp"), ("logs", ".log")):
+        src = os.path.join(out, sub, fid + ext)
+        if os.path.exists(src):
+            dst = os.path.join(adir, f"{fid}.a{n}{ext}")
+            os.replace(src, dst)
+            moved[ext] = os.path.relpath(dst, out)
+    entry = dict(t=time.strftime("%Y-%m-%d %H:%M:%S"), fault_id=fid, attempt=n, reason=reason,
+                 files=moved)
+    _jsonl(os.path.join(out, "attempts.jsonl"), entry)
+    return entry
+
+
+def _write_results(out, rows, meta):
+    recs = {r["fault_id"]: _final(os.path.join(out, "raw", f"{r['fault_id']}.json")) for r in rows}
+    done = [r for r in rows if recs[r["fault_id"]]]
+    with open(os.path.join(out, "results.csv"), "w", newline="") as fh:
+        wr = csv.DictWriter(fh, fieldnames=RESULT_FIELDS)
+        wr.writeheader()
+        for r in done:
+            wr.writerow(_flat(recs[r["fault_id"]], r))
+    walls = [recs[r["fault_id"]].get("process_wall_s") or 0 for r in done]
+    trial = [recs[r["fault_id"]].get("trial_wall_s") or 0 for r in done]
+    cats = {}
+    for r in done:
+        c = recs[r["fault_id"]].get("category")
+        cats[c] = cats.get(c, 0) + 1
+    segs = []
+    sp = os.path.join(out, "segments.jsonl")
+    if os.path.exists(sp):
+        with open(sp) as fh:
+            segs = [json.loads(x) for x in fh if x.strip()]
+    ends = [s for s in segs if s.get("event") == "end"]
+    seg_wall = sum(s.get("wall_s") or 0 for s in ends)
+    seg_run = sum(s.get("ran") or 0 for s in ends)
+    attempts = []
+    ap_ = os.path.join(out, "attempts.jsonl")
+    if os.path.exists(ap_):
+        with open(ap_) as fh:
+            attempts = [json.loads(x) for x in fh if x.strip()]
+    meta.update(n_list=len(rows), n_final=len(done), missing=[r["fault_id"] for r in rows
+                                                               if not recs[r["fault_id"]]],
+                categories=cats, segments=len(ends), attempts_archived=len(attempts),
+                process_wall_s=dict(mean=round(sum(walls) / len(walls), 2), min=min(walls),
+                                    max=max(walls)) if walls else None,
+                trial_wall_s=dict(mean=round(sum(trial) / len(trial), 2), min=min(trial),
+                                  max=max(trial)) if trial else None,
+                wall_s_all_segments=round(seg_wall, 1),
+                throughput_faults_per_h=round(3600 * seg_run / seg_wall, 1) if seg_wall else None)
+    with open(os.path.join(out, "campaign.json"), "w") as fh:
+        json.dump(meta, fh, indent=1, default=str)
+    return meta
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -189,32 +285,78 @@ def main(argv=None):
     ap.add_argument("--keep-work", action="store_true")
     ap.add_argument("--no-preflight", action="store_true",
                     help="skip the fault-free trial run before the list")
+    ap.add_argument("--retries", type=int, default=1,
+                    help="re-runs of a fault whose process left no trial record")
+    ap.add_argument("--expect-faults-sha256", default=None,
+                    help="refuse to run unless the fault list has this SHA-256")
+    ap.add_argument("--collect", action="store_true",
+                    help="only rebuild results.csv / campaign.json from raw/")
     args = ap.parse_args(argv)
 
     args.out = os.path.abspath(args.out)   # the trial runs in its own work directory
     runner = os.path.abspath(args.runner)
     runfiles = runner + ".runfiles"
-    assert os.path.isdir(os.path.join(runfiles, "_main")), runfiles
-    _check_runfiles(runfiles)
+    faults_sha = _sha(args.faults)
+    if args.expect_faults_sha256 and faults_sha != args.expect_faults_sha256:
+        sys.exit(f"{args.faults}: SHA-256 {faults_sha}, expected {args.expect_faults_sha256}")
     with open(args.faults) as fh:
         rows = list(csv.DictReader(fh))
     if args.ids:
         want = set(args.ids.split(","))
         rows = [r for r in rows if r["fault_id"] in want]
-    os.makedirs(os.path.join(args.out, "raw"), exist_ok=True)
-    os.makedirs(os.path.join(args.out, "logs"), exist_ok=True)
+    ids = [r["fault_id"] for r in rows]
+    assert len(ids) == len(set(ids)), "duplicate fault ids in the list"
+    for d in ("raw", "logs"):
+        os.makedirs(os.path.join(args.out, d), exist_ok=True)
+    lock = open(os.path.join(args.out, ".lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(f"{args.out} is locked by another driver")
+
+    meta = dict(runner=runner, faults=os.path.abspath(args.faults), faults_sha256=faults_sha,
+                n=len(rows), jobs=args.jobs, pythonpath=_pythonpath(runfiles) if os.path.isdir(
+                    runfiles) else None,
+                git=_git(os.path.dirname(os.path.abspath(__file__))),
+                host=socket.gethostname(), nproc=os.cpu_count(), python=sys.version.split()[0])
+    old = os.path.join(args.out, "campaign.json")
+    if os.path.exists(old):
+        with open(old) as fh:
+            prev = json.load(fh)
+        for k in ("start", "preflight", "preflights"):
+            if k in prev:
+                meta[k] = prev[k]
+    if args.collect:
+        print(json.dumps(_write_results(args.out, rows, meta), indent=1, default=str))
+        return
+
+    assert os.path.isdir(os.path.join(runfiles, "_main")), runfiles
+    _check_runfiles(runfiles)
     tmp_root = args.tmp or os.path.join(args.out, "work")
     os.makedirs(tmp_root, exist_ok=True)
+    meta.setdefault("start", time.strftime("%Y-%m-%d %H:%M:%S"))
+    seg_start = time.strftime("%Y-%m-%d %H:%M:%S")
 
-    meta = dict(runner=runner, faults=os.path.abspath(args.faults), n=len(rows), jobs=args.jobs,
-                pythonpath=_pythonpath(runfiles), git=_git(os.path.dirname(os.path.abspath(
-                    __file__))),
-                host=socket.gethostname(), nproc=os.cpu_count(), python=sys.version.split()[0],
-                start=time.strftime("%Y-%m-%d %H:%M:%S"))
+    # resume: final records are kept; anything else of a listed id is archived
+    todo = []
+    for r in rows:
+        fid = r["fault_id"]
+        rp = os.path.join(args.out, "raw", f"{fid}.json")
+        if _final(rp):
+            continue
+        if any(os.path.exists(p) for p in (rp, rp + ".tmp", os.path.join(args.out, "logs",
+                                                                          f"{fid}.log"))):
+            _archive(args.out, fid, "incomplete record from an interrupted segment")
+        todo.append(r)
+    _jsonl(os.path.join(args.out, "segments.jsonl"),
+           dict(event="start", t=seg_start, pid=os.getpid(), todo=len(todo), listed=len(rows),
+                jobs=args.jobs, git=meta["git"], faults_sha256=faults_sha))
+    print(f"segment start {seg_start}: {len(rows) - len(todo)} final, {len(todo)} to run",
+          flush=True)
 
     # preflight: one fault-free trial through the same path must reproduce
-    # the fault-free run the list was drawn against
-    if rows and not args.no_preflight:
+    # the fault-free run the list was drawn against (every segment)
+    if todo and not args.no_preflight:
         r0 = rows[0]
         wl = r0.get("workload") or ""
         pre = dict(fault_id=f"preflight-{wl + '-' if wl else ''}{r0['netlist']}",
@@ -222,57 +364,69 @@ def main(argv=None):
                    window_cycles=r0.get("window_cycles", ""))
         if wl:
             pre["workload"] = wl
+        prp = os.path.join(args.out, "raw", pre["fault_id"] + ".json")
+        if os.path.exists(prp) or os.path.exists(prp + ".tmp"):
+            _archive(args.out, pre["fault_id"], "preflight of an earlier segment")
         rec = run_one(pre, runner, runfiles, args.out, args.keep_work, tmp_root)
         ok = (rec.get("category") == "masked" and rec.get("output_match") is True
               and (rec.get("status_final") or {}).get("raw") == 1
               and str(rec.get("cycles_run")) == str(r0.get("window_cycles")))
-        meta["preflight"] = {k: rec.get(k) for k in (
+        pf = {k: rec.get(k) for k in (
             "category", "cycles_run", "output_match", "status_final", "corr_vme", "corr_rvv",
             "clock_period_ps", "sim_precision_ps", "trial_wall_s", "process_wall_s", "sim_error")}
-        print(f"preflight: {meta['preflight']}", flush=True)
+        meta["preflight"] = pf
+        meta.setdefault("preflights", []).append(dict(t=seg_start, ok=ok, **pf))
+        print(f"preflight: {pf}", flush=True)
         if not ok:
-            sys.exit(f"preflight failed (see {rec.get('log')}): {meta['preflight']}")
+            _jsonl(os.path.join(args.out, "segments.jsonl"),
+                   dict(event="abort", t=time.strftime("%Y-%m-%d %H:%M:%S"), reason="preflight"))
+            sys.exit(f"preflight failed (see {rec.get('log')}): {pf}")
+
+    def job(r):
+        tries = 0
+        while True:
+            rec = run_one(r, runner, runfiles, args.out, args.keep_work, tmp_root)
+            if not rec.get("driver_no_record") or tries >= args.retries:
+                return rec, tries
+            tries += 1
+            _archive(args.out, r["fault_id"],
+                     f"no trial record (returncode {rec.get('returncode')}); retry {tries}")
+
     t0 = time.time()
-    recs = {}
-    lock = threading.Lock()
+    ndone = [0]
+    lk = threading.Lock()
+    prog = os.path.join(args.out, "progress.jsonl")
     with ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futs = {ex.submit(run_one, r, runner, runfiles, args.out, args.keep_work, tmp_root): r
-                for r in rows}
+        futs = {ex.submit(job, r): r for r in todo}
         for f in as_completed(futs):
             r = futs[f]
             try:
-                rec = f.result()
-            except Exception as e:  # noqa: BLE001 -- driver error: keep going, record it
-                rec = dict(r, category="sim_fail", sim_error=f"campaign driver: {e!r}")
-            with lock:
-                recs[r["fault_id"]] = rec
-                print(f"[{len(recs)}/{len(rows)}] {r['fault_id']} {r.get('fault_model')} "
+                rec, tries = f.result()
+            except Exception as e:  # noqa: BLE001 -- driver error: record it, keep going
+                rec, tries = dict(r, category="sim_fail",
+                                  sim_error=f"campaign driver: {e!r}"), None
+                _jsonl(os.path.join(args.out, "driver_errors.jsonl"),
+                       dict(t=time.strftime("%Y-%m-%d %H:%M:%S"), fault_id=r["fault_id"],
+                            error=repr(e)))
+            with lk:
+                ndone[0] += 1
+                _jsonl(prog, dict(t=time.strftime("%Y-%m-%d %H:%M:%S"), fault_id=r["fault_id"],
+                                  category=rec.get("category"), retries=tries,
+                                  wall=rec.get("process_wall_s"),
+                                  stratum=r.get("stratum"), model=r.get("fault_model")))
+                print(f"[{ndone[0]}/{len(todo)}] {r['fault_id']} {r.get('fault_model')} "
                       f"{r.get('domain')} -> {rec.get('category')} "
                       f"({rec.get('process_wall_s')} s)", flush=True)
-    meta["wall_s"] = round(time.time() - t0, 1)
+    wall = round(time.time() - t0, 1)
+    _jsonl(os.path.join(args.out, "segments.jsonl"),
+           dict(event="end", t=time.strftime("%Y-%m-%d %H:%M:%S"), pid=os.getpid(),
+                ran=len(todo), wall_s=wall))
+    meta["wall_s"] = wall
     meta["end"] = time.strftime("%Y-%m-%d %H:%M:%S")
-
-    with open(os.path.join(args.out, "results.csv"), "w", newline="") as fh:
-        wr = csv.DictWriter(fh, fieldnames=RESULT_FIELDS)
-        wr.writeheader()
-        for r in rows:
-            wr.writerow(_flat(recs[r["fault_id"]], r))
-    walls = [recs[r["fault_id"]].get("process_wall_s") or 0 for r in rows]
-    trial = [recs[r["fault_id"]].get("trial_wall_s") or 0 for r in rows]
-    cats = {}
-    for r in rows:
-        c = recs[r["fault_id"]].get("category")
-        cats[c] = cats.get(c, 0) + 1
-    meta.update(categories=cats,
-                process_wall_s=dict(mean=round(sum(walls) / len(walls), 2), min=min(walls),
-                                    max=max(walls)) if walls else None,
-                trial_wall_s=dict(mean=round(sum(trial) / len(trial), 2), min=min(trial),
-                                  max=max(trial)) if trial else None,
-                throughput_faults_per_h=round(3600 * len(rows) / meta["wall_s"], 1)
-                if meta["wall_s"] else None)
-    with open(os.path.join(args.out, "campaign.json"), "w") as fh:
-        json.dump(meta, fh, indent=1)
-    print(json.dumps(meta, indent=1))
+    meta = _write_results(args.out, rows, meta)
+    print(json.dumps(meta, indent=1, default=str))
+    if meta["missing"]:
+        sys.exit(f"{len(meta['missing'])} faults without a final record")
 
 
 if __name__ == "__main__":
