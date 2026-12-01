@@ -28,9 +28,14 @@ Each case's trace slice is copied to TEST_UNDECLARED_OUTPUTS_DIR/<case>.log;
 the same lines are in test.log.
 
 After every run the host status word (CSR +0x8, read over AXI like any
-host would) is checked: ft_cause (bits 3:2) must be the cause of the first
-FT trap at L1 in the trace (`cause=` of [VME_FT_L1_TRAP]), 0 if there was
-none. [HOST_STATUS] lines are appended to the case log.
+host would) is checked.  The fault cases use the path software actually
+takes: once the task is started, the host polls the status word until
+ft_cause (bits 3:2) is nonzero, compares that first value with the code the
+case declares up front, and reports DETECTED on a match.  A different code
+fails at once; no cause at all fails on a bounded timeout.  The poll never
+waits for halted, fault, the handler or a trace line, and the expected code
+is never taken from the trace - the trace is only read afterwards, for
+diagnosis.  [HOST_STATUS] / [HOST_CAUSE] lines are appended to the case log.
 
 Which faults are injected is fixed per Bazel target by plusargs, so each
 injection target runs exactly one of the cases below.
@@ -161,12 +166,19 @@ def _case_log(case, line):
             fh.write(line + "\n")
 
 
-async def _host_status(fixture, case, what):
-    """Read the status word over the host AXI port (0x30008)."""
+async def _read_status(fixture):
+    """One AXI read of the host status word; nothing is logged."""
     core = fixture.core_mini_axi
     raw = await core.read_csr(CSR_STATUS)
     v = int(np.asarray(raw, dtype=np.uint8).view(np.uint32)[0])
-    st = dict(raw=v, halted=v & 1, fault=(v >> 1) & 1, ft_cause=(v >> 2) & 3)
+    return dict(raw=v, halted=v & 1, fault=(v >> 1) & 1, ft_cause=(v >> 2) & 3)
+
+
+async def _host_status(fixture, case, what):
+    """Read the status word over the host AXI port (0x30008) and log it."""
+    core = fixture.core_mini_axi
+    st = await _read_status(fixture)
+    v = st["raw"]
     line = (f"[HOST_STATUS] {get_sim_time('ns'):.1f}ns {what}: 0x{core.csr_base_addr + CSR_STATUS:x}"
             f"=0x{v:08x} halted={st['halted']} fault={st['fault']} ft_cause={st['ft_cause']}"
             f"({FT_CAUSE[st['ft_cause']]}) io_halted={int(core.dut.io_halted.value)}"
@@ -176,16 +188,35 @@ async def _host_status(fixture, case, what):
     return st
 
 
-def _first_ft_cause(tr):
-    """Cause of the first FT error the RTL reported (0: none).
+async def _await_cause(fixture, case, expect, timeout_cycles=20000, poll_cycles=10):
+    """Poll the status word the way software would; return the first cause.
 
-    [VME_FT_ERR] is emitted by RvvCore once per confirmed error, in the order
-    the errors happen; the host-visible cause is the first of them.
+    The first nonzero ft_cause is compared with the code this case declares
+    up front: a match is DETECTED, anything else fails immediately, and a
+    timeout only if no cause ever appears.  Nothing here looks at the trace
+    or waits for the core to stop.
     """
-    for _, f, _ in tr.errs:
-        if int(f["cause"]):
-            return int(f["cause"])
-    return 0
+    core = fixture.core_mini_axi
+    allowed = (expect,) if isinstance(expect, int) else tuple(expect)
+    cyc = 0
+    while True:
+        st = await _read_status(fixture)
+        if st["ft_cause"]:
+            line = (f"[HOST_CAUSE] {get_sim_time('ns'):.1f}ns {case.name}: first nonzero "
+                    f"ft_cause={st['ft_cause']} ({FT_CAUSE[st['ft_cause']]}) after {cyc} "
+                    f"cycles, expected {expect}; status 0x{st['raw']:08x}")
+            info("%s", line)
+            _case_log(case, line)
+            assert st["ft_cause"] in allowed, (
+                f"{case.name}: host read ft_cause={st['ft_cause']} "
+                f"({FT_CAUSE[st['ft_cause']]}), expected {expect}")
+            return st, cyc
+        if cyc >= timeout_cycles:
+            raise AssertionError(
+                f"{case.name}: no FT cause within {timeout_cycles} cycles, so the host "
+                f"would never learn the task failed (status 0x{st['raw']:08x})")
+        await ClockCycles(core.dut.io_aclk, poll_cycles)
+        cyc += poll_cycles
 
 
 async def _host_stuck_reset_rerun(fixture, case, want):
@@ -210,13 +241,18 @@ async def _host_stuck_reset_rerun(fixture, case, want):
     return stuck
 
 
-async def _run(fixture, case, timeout=300000, wait_halt=True, dut=None,
-               until="[VME_FT_ERR]", until_count=1):
+async def _run(fixture, case, timeout=300000, wait_halt=True, expect_cause=None,
+               settle=200):
     """Reset, load, run one case; return (trace, outputs, fflags).
 
-    `until` is the trace line that ends a run that is not expected to halt,
-    once it has appeared `until_count` times: an FT error report, or
-    something else (a flush, for a run that only needs to reach a trap).
+    `expect_cause` is the ft_cause code this case declares for the first FT
+    error it produces (an int, or a tuple for the one case whose two errors
+    may come in either order).  With it, the run is followed by the host's
+    own poll: the task is started and the status word is read until ft_cause
+    is nonzero, then compared with that declared code.  A mismatching code
+    fails at once and no cause at all fails on the timeout; nothing waits on
+    the trace.  `settle` cycles are run after the detection so that the
+    trace still captures the aftermath.
     """
     r = runfiles.Create()
     elf = r.Rlocation("coralnpu_hw/tests/cocotb/vme_test/vme_ft_overlap_test.elf")
@@ -238,18 +274,18 @@ async def _run(fixture, case, timeout=300000, wait_halt=True, dut=None,
         for k, s in enumerate(case.specs()):
             fh.write(f"[VME_FT_SPEC] seq={k} tile={s['tile']} tm={s['tm']} tn={s['tn']}\n")
     await fixture.write_ptr("ov_impl", case.impl)
-    if wait_halt:
-        await fixture.run_to_halt(timeout_cycles=timeout)
-    else:
-        core = fixture.core_mini_axi
+    core = fixture.core_mini_axi
+    first_cause = None
+    if expect_cause is not None:
         await core.execute_from(fixture.entry_point)
-        for _ in range(timeout // 200):
-            await ClockCycles(core.dut.io_aclk, 200)
-            with open(TRACE) as fh:
-                fh.seek(start)
-                if fh.read().count(until) >= until_count:
-                    break
-        await ClockCycles(core.dut.io_aclk, 50)
+        st, waited = await _await_cause(fixture, case, expect_cause,
+                                        timeout_cycles=timeout)
+        first_cause = st["ft_cause"]
+        info("[%s] DETECTED: ft_cause=%d (%s) after %d polled cycles",
+             case.name, first_cause, FT_CAUSE[first_cause], waited)
+        await ClockCycles(core.dut.io_aclk, settle)
+    elif wait_halt:
+        await fixture.run_to_halt(timeout_cycles=timeout)
     with open(TRACE) as fh:
         fh.seek(start)
         lines = fh.readlines()
@@ -260,9 +296,13 @@ async def _run(fixture, case, timeout=300000, wait_halt=True, dut=None,
     tr = CHK.Trace(lines)
     info("[%s] trace summary:\n%s", case.name, tr.summary())
     tr.host = await _host_status(fixture, case, "after the run")
-    want = _first_ft_cause(tr)
-    assert tr.host["ft_cause"] == want, (
-        f"host ft_cause {tr.host['ft_cause']} != first L1 FT cause {want}")
+    if expect_cause is None:
+        assert tr.host["ft_cause"] == 0, (
+            f"{case.name}: host ft_cause {tr.host['ft_cause']} after a run with no FT error")
+    else:
+        assert tr.host["ft_cause"] == first_cause, (
+            f"{case.name}: ft_cause {tr.host['ft_cause']} after the run, {first_cause} "
+            "when first read")
     if wait_halt:
         assert tr.host["halted"] == 1, tr.host
     outs, fflags = {}, None
@@ -520,7 +560,8 @@ async def vme_ft_inj_trap_test(fixture):
     retry_max = _rtl_retry_max()
     nfail = max(retry_max, 1)
     case = Case("inj_trap", "ov_pair_diff", 16, 16, 4, seed=71)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          expect_cause=2)
     _log_key_events(case, tr)
     assert not tr.errors, "trace violations:\n  " + "\n  ".join(tr.errors[:20])
     # the failing instruction stops: nothing retires, nothing is flushed
@@ -709,7 +750,8 @@ async def vme_ft_inj_trap_fe_test(fixture):
     retry_max = _rtl_retry_max()
     nfail = max(retry_max, 1)
     case = Case("inj_trap_fe", "ov_trap_fe", 16, 16, 4, seed=72)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          expect_cause=2)
     _log_key_events(case, tr)
     assert not tr.errors, "trace violations:\n  " + "\n  ".join(tr.errors[:20])
     allins = tr.insns + tr.flushed_insns
@@ -802,7 +844,8 @@ async def vme_ft_inj_rs_par_test(fixture):
     +VME_FT_INJ_SITE=rs +VME_FT_INJ_N=1 +VME_FT_INJ_BIT=0
     """
     case = Case("inj_rs_par", "ov_pair_diff", 16, 16, 4, seed=96)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          expect_cause=3)
     info("[%s] %s", case.name, _rspar_cfg())
     _log_key_events(case, tr)
     _spec_count_only(tr, 0)
@@ -855,8 +898,11 @@ async def vme_ft_inj_two_traps_test(fixture):
     +RVV_FT_INJ_N=1 +RVV_FT_INJ_PERSIST=1
     """
     case = Case("inj_two_traps", "ov_trap_rvv", 16, 16, 4, seed=73)
+    # Both sources fail in this one; which one reports first is not fixed by
+    # the program, so both codes are accepted as the first nonzero value.
+    # The point of the case is that the second one does not replace it.
     tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
-                          until="[VME_FT_ERR]", until_count=2)
+                          expect_cause=(1, 2), settle=6000)
     _log_key_events(case, tr)
     ft = [(t, f["source"], int(f["cause"])) for t, f, _ in tr.errs if int(f["cause"])]
     info("[inj_two_traps] FT reports (time, source, cause): %s", ft)
@@ -883,7 +929,8 @@ async def vme_ft_inj_rs_mid_par_test(fixture):
     +VME_FT_INJ_SITE=rs_mid +VME_FT_INJ_N=1 +VME_FT_INJ_BIT=0
     """
     case = Case("inj_rs_mid_par", "ov_pair_diff", 16, 16, 4, seed=97)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          expect_cause=3)
     info("[%s] %s", case.name, _rspar_cfg())
     _log_key_events(case, tr)
     _spec_count_only(tr, 1)
@@ -920,7 +967,8 @@ async def vme_ft_inj_rs_tag_par_test(fixture):
     +VME_FT_INJ_SITE=rs +VME_FT_INJ_N=1 +VME_FT_INJ_FIELD=tag +VME_FT_INJ_BIT=0
     """
     case = Case("inj_rs_tag_par", "ov_pair_diff", 16, 16, 4, seed=98)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          expect_cause=3)
     _log_key_events(case, tr)
     _spec_count_only(tr, 0)
     inj = tr.injects[0][1]
@@ -947,7 +995,8 @@ async def vme_ft_inj_rs_young_par_test(fixture):
     +VME_FT_INJ_SITE=rs +VME_FT_INJ_N=2 +VME_FT_INJ_LANE=2 +VME_FT_INJ_FIELD=vs1 +VME_FT_INJ_BIT=5
     """
     case = Case("inj_rs_young_par", "ov_pair_diff", 16, 16, 4, seed=99)
-    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False)
+    tr, _, _ = await _run(fixture, case, timeout=20000, wait_halt=False,
+                          expect_cause=3)
     _log_key_events(case, tr)
     _spec_count_only(tr, 1)
     inj = tr.injects[0][1]

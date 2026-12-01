@@ -11,14 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""RVV FT retries exhausted, as seen by the host (06 M1).
+"""RVV FT retries exhausted, as seen by the host (06 M1/M2).
 
 Same model, binary and plusargs as rvv_arithmetic_ft_trap_cocotb_test
 (+RVV_FT_INJ_N=5 +RVV_FT_INJ_PERSIST=1: every comparison from the 5th on is
-corrupted), but instead of the arithmetic check it reads the host status
-word (CSR +0x8 over AXI): bits 3:2 must be 1 (RVV retries exhausted) after
-the trap, whether or not the handler gets to ebreak, then 0 after the host's
-core reset, and a run with fewer than 5 comparisons must finish normally.
+corrupted), but instead of the arithmetic check it uses the host's own
+recovery path: the task is started, then the status word (CSR +0x8 over AXI)
+is polled until ft_cause is nonzero, and that first value is compared with
+the code declared here (1, RVV retries exhausted).  The poll never waits for
+halted, fault, the handler or a trace line - the core may be stuck in the
+scalar LSU and this must work anyway.  The value is then checked again 2000
+cycles later (it must be held), cleared by the host's core reset, and a run
+with fewer than 5 comparisons must finish normally with ft_cause 0.
 """
 
 import cocotb
@@ -35,16 +39,47 @@ def info(fmt, *args):
     print("[rvv_ft_host] " + (fmt % args if args else fmt), flush=True)
 
 
-async def _status(fixture, what):
+async def _read_status(fixture):
+    """One AXI read of the host status word; nothing is logged."""
     core = fixture.core_mini_axi
     raw = await core.read_csr(CSR_STATUS)
     v = int(np.asarray(raw, dtype=np.uint8).view(np.uint32)[0])
-    st = dict(raw=v, halted=v & 1, fault=(v >> 1) & 1, ft_cause=(v >> 2) & 3)
+    return dict(raw=v, halted=v & 1, fault=(v >> 1) & 1, ft_cause=(v >> 2) & 3)
+
+
+async def _status(fixture, what):
+    core = fixture.core_mini_axi
+    st = await _read_status(fixture)
     info("[HOST_STATUS] %.1fns %s: 0x%x=0x%08x halted=%d fault=%d ft_cause=%d io_halted=%d "
-         "io_fault=%d", get_sim_time("ns"), what, core.csr_base_addr + CSR_STATUS, v,
+         "io_fault=%d", get_sim_time("ns"), what, core.csr_base_addr + CSR_STATUS, st["raw"],
          st["halted"], st["fault"], st["ft_cause"], int(core.dut.io_halted.value),
          int(core.dut.io_fault.value))
     return st
+
+
+async def _poll_cause(fixture, expect, timeout_cycles=20000, poll_cycles=10):
+    """Poll +0x8 like software would; the first nonzero cause decides.
+
+    A match with `expect` is DETECTED, anything else fails at once, and only
+    a run with no cause at all reaches the bounded timeout.
+    """
+    core = fixture.core_mini_axi
+    cyc = 0
+    while True:
+        st = await _read_status(fixture)
+        if st["ft_cause"]:
+            info("[HOST_CAUSE] %.1fns first nonzero ft_cause=%d after %d cycles "
+                 "(expected %d); status 0x%08x", get_sim_time("ns"), st["ft_cause"],
+                 cyc, expect, st["raw"])
+            assert st["ft_cause"] == expect, (
+                f"host read ft_cause={st['ft_cause']}, expected {expect}")
+            return st, cyc
+        if cyc >= timeout_cycles:
+            raise AssertionError(
+                f"no FT cause within {timeout_cycles} cycles, so the host would never "
+                f"learn the task failed (status 0x{st['raw']:08x})")
+        await ClockCycles(core.dut.io_aclk, poll_cycles)
+        cyc += poll_cycles
 
 
 async def _start(fixture, rng, fn, vl):
@@ -81,9 +116,9 @@ async def rvv_ft_cause_host_test(fixture):
     st = await _status(fixture, "before run 1")
     assert st["ft_cause"] == 0, st
     await _start(fixture, rng, "test_i8_m8", 128)
-    halted = await _wait_halted(core, 20000)
-    st = await _status(fixture, "run 1 (m8, persistent fault), 20000 cycles")
-    assert st["ft_cause"] == 1, st
+    st, waited = await _poll_cause(fixture, expect=1, timeout_cycles=20000)
+    info("run 1: DETECTED ft_cause=1 after %d polled cycles", waited)
+    halted = bool(st["halted"])
     info("run 1: handler %s", "reached ebreak (halted, fault)" if halted else
          "stuck (not halted after 20000 cycles)")
     await ClockCycles(core.dut.io_aclk, 2000)
