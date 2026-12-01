@@ -224,7 +224,9 @@ module rvv_backend_ft
 // ---results: pair, compare, forward--------------------------------
   localparam int NP = `NUM_SMPORT;
 
-  logic [NP-1:0]    hit, first, has_partner, decide, store, match, fwd, err;
+  logic [NP-1:0]    hit, first, has_partner, decide, store, match, fwd;
+  logic [NP-1:0]    exhaust;                 // entry is out of retries (per entry)
+  logic [NP-1:0]    err;                     // report bits (one per cycle)
   logic [NP-1:0]    inj_mask;
   PU2ROB_t [NP-1:0] other;
 
@@ -296,10 +298,13 @@ module rvv_backend_ft
       if (inj_mask[j]) cmp_b.w_data[0] = ~cmp_b.w_data[0];
       match[j]     = decide[j] && same_result(res_arb2ft[j], cmp_b);
       fwd[j]       = decide[j] && match[j];
-      // Out of retries: report, do not replay. One report per cycle (a
-      // later one would carry the same cause anyway).
-      err[j]       = decide[j] && !match[j] &&
+      // Out of retries: report, do not replay. Judged per entry, because two
+      // different entries can reach the limit in the same cycle and each of
+      // them must be abandoned. The host needs only one report per cycle, so
+      // the merge happens here, on the single report bit, and nowhere else.
+      exhaust[j]   = decide[j] && !match[j] &&
                      (retry[res_arb2ft[j].rob_entry] == RW'(RMAX));
+      err[j]       = exhaust[j];
       for (int p = 0; p < j; p++) if (err[p]) err[j] = 1'b0;
       // Non-FT results pass through; an FT entry reaches the ROB once,
       // after both executions agree.
@@ -346,7 +351,7 @@ module rvv_backend_ft
           have[e] <= 1'b0;
           if (match[j]) begin
             vld[e] <= 1'b0;                   // verified result goes to ROB
-          end else if (!err[j]) begin
+          end else if (!exhaust[j]) begin
             pend [e] <= 2'd2;                 // replay both copies
             retry[e] <= retry[e] + 1'b1;
           end                                 // else: out of retries, abandoned
@@ -383,7 +388,7 @@ module rvv_backend_ft
       st_cmp      <= st_cmp      + $countones(decide);
       st_match    <= st_match    + $countones(fwd);
       st_mismatch <= st_mismatch + $countones(decide & ~match);
-      st_err      <= st_err      + $countones(err);
+      st_err      <= st_err      + $countones(exhaust);
       for (int u = 0; u < NU; u++) st_unit[u] <= st_unit[u] + 64'(inj_fire[u]);
     end
   end
@@ -393,14 +398,14 @@ module rvv_backend_ft
       if (decide[j] && !match[j])
         $display("[RVV_FT] %0t mismatch rob_entry=%0d unit=%0d retry=%0d%s pc_a=%h pc_b=%h a=%h b=%h", $time,
                  res_arb2ft[j].rob_entry, unit[res_arb2ft[j].rob_entry], retry[res_arb2ft[j].rob_entry],
-                 err[j] ? " -> REPORT" : " -> replay",
+                 exhaust[j] ? " -> REPORT" : " -> replay",
 `ifdef TB_SUPPORT
                  res_arb2ft[j].uop_pc, other[j].uop_pc,
 `else
                  0, 0,
 `endif
                  res_arb2ft[j].w_data, other[j].w_data);
-      if (err[j])
+      if (exhaust[j])
         $display("[RVV_FT] %0t report rob_entry=%0d rob_tag=%0d rptr=%0d", $time,
                  res_arb2ft[j].rob_entry, tag[res_arb2ft[j].rob_entry], rob_rptr);
       if (inj_mask[j])

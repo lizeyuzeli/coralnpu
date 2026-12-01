@@ -811,6 +811,51 @@ cocotb_test_suite(
     verilator_model = ":rvv_core_ft_cause_model",
 )
 
+# rvv_backend_ft's retry exhaustion, module level: the decision must be made
+# per ROB entry and merged only at the single report bit. Two different
+# entries that reach the limit in the same cycle must both be abandoned;
+# merging earlier replays the later entry after its last retry (and wraps its
+# counter), which no check on the host's ft_cause can see.
+verilator_cocotb_model(
+    name = "rvv_backend_ft_dup_err_model",
+    cflags = VERILATOR_BUILD_ARGS + [
+        "-DZVT_ON",
+        "-DZVTBF16FMM_ON",
+        "-DZVTI16I32MM_ON",
+        "-DVME_FT_ON",
+        "-DRVV_FT_ON",
+    ],
+    hdl_toplevel = "rvv_backend_ft_dup_err_wrapper",
+    trace = False,
+    verilog_sources = [
+        "//hdl/chisel/src/coralnpu:VmeCoreMiniAxi.sv",
+        ":rvv_backend_ft_dup_err_wrapper.sv",
+    ],
+    vlt_tpl = ":rvv_backend_ft_dup_err.vlt",
+    deps = [],
+)
+
+cocotb_test_suite(
+    name = "rvv_backend_ft_dup_err_test",
+    simulators = ["verilator"],
+    testcases = [
+        "ft_dup_exhaust_same_cycle_test",
+        "ft_exhaust_single_and_pair_test",
+    ],
+    testcases_vname = "",
+    tests_kwargs = {
+        "hdl_toplevel": "rvv_backend_ft_dup_err_wrapper",
+        "waves": False,
+        "seed": "42",
+        "test_module": ["rvv_backend_ft_dup_err_test.py"],
+        "deps": [
+            "@bazel_tools//tools/python/runfiles",
+        ],
+        "size": "medium",
+    },
+    verilator_model = ":rvv_backend_ft_dup_err_model",
+)
+
 # --- 05 M7: RS payload parity (VME_FT_RSPAR_ON, 04 §4.2 part 2) ---
 VME_DATA = [
     ":vme_altfmt_test",

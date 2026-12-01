@@ -1,0 +1,4 @@
+`verilator_config
+
+// rvv_backend_ft_dup_err_wrapper: ports for cocotb
+public -module "rvv_backend_ft_dup_err_wrapper" -var "*"
