@@ -51,7 +51,8 @@ RESULT_FIELDS = [
     # fault row
     "fault_id", "netlist", "netlist_sha256", "seed", "domain", "subdomain", "cell_class",
     "fault_model", "instance", "cell_ref", "cell_area", "pin", "pin_function", "u_time", "cycle",
-    "window_cycles", "clock_ps", "set_offset_ps", "set_width_ps",
+    "window_cycles", "clock_ps", "set_offset_ps", "set_width_ps", "workload", "stratum",
+    "stratum_cells", "stratum_area",
     # injection evidence
     "inj_ns", "inject_effective", "inj_pre", "inj_post", "inj_note", "seu_natural_ok",
     "set_window_ps", "set_edges_covered", "set_f_pre_ok", "set_release_ok",
@@ -61,7 +62,8 @@ RESULT_FIELDS = [
     "cycles_run", "output_read", "output_match", "output_mismatch", "corr_vme", "corr_rvv",
     "corr_events", "sim_error",
     # measurement
-    "clock_period_ps", "sim_precision_ps", "trial_wall_s", "process_wall_s", "returncode", "log",
+    "clock_period_ps", "sim_precision_ps", "trial_wall_s", "wall_to_exec_s", "wall_run_s",
+    "process_wall_s", "returncode", "log",
 ]
 
 
@@ -148,7 +150,7 @@ def _check_runfiles(runfiles):
     (a runner built before a module was added runs stale or fails)."""
     here = os.path.dirname(os.path.abspath(__file__))
     bad = []
-    for name in ("fi_trial.py", "fi_lib.py", "fi_classify.py"):
+    for name in ("fi_trial.py", "fi_lib.py", "fi_classify.py", "fi_workloads.py"):
         rf = os.path.join(runfiles, "_main", "tests", "cocotb", "fi", name)
         src = os.path.join(here, name)
         if not os.path.exists(rf):
@@ -214,8 +216,12 @@ def main(argv=None):
     # the fault-free run the list was drawn against
     if rows and not args.no_preflight:
         r0 = rows[0]
-        pre = dict(fault_id=f"preflight-{r0['netlist']}", netlist=r0["netlist"],
-                   fault_model="NONE", cycle=0, window_cycles=r0.get("window_cycles", ""))
+        wl = r0.get("workload") or ""
+        pre = dict(fault_id=f"preflight-{wl + '-' if wl else ''}{r0['netlist']}",
+                   netlist=r0["netlist"], fault_model="NONE", cycle=0,
+                   window_cycles=r0.get("window_cycles", ""))
+        if wl:
+            pre["workload"] = wl
         rec = run_one(pre, runner, runfiles, args.out, args.keep_work, tmp_root)
         ok = (rec.get("category") == "masked" and rec.get("output_match") is True
               and (rec.get("status_final") or {}).get("raw") == 1

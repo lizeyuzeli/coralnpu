@@ -28,6 +28,7 @@ exports_files(
         "check_commit_uniqueness.py",
         "vme_ft_overlap_bench.py",
         "vme_test_bench.py",
+        "vme_test_utils.h",
     ],
     visibility = ["//tests/cocotb/fi:__pkg__"],
 )

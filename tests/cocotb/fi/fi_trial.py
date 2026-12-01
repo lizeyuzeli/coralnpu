@@ -11,12 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""06 M4 gate-level fault-injection tests (frozen b2f62229 netlists).
+"""06 M4/M5 gate-level fault-injection tests (frozen b2f62229 netlists).
 
-  fi_golden_test     fault-free trial: the first case of the official
-                     vme_matmul_int8_test, output equal to the numpy
-                     reference, status 0x1, no FT correction event; prints
-                     the measured clock period and simulator precision
++FI_WORKLOAD selects the program: vme_m4 (default, the M4 pilot: first case
+of the official vme_matmul_int8_test) or an M5 workload of fi_workloads.py.
+
+  fi_golden_test     fault-free trial of the workload, output equal to the
+                     numpy reference, status 0x1, no FT correction event;
+                     prints the measured clock period, simulator precision
+                     and execution-unit activity
   fi_trial_test      one fault, then classify. The fault comes from
                      $FI_FAULT (a JSON fault-list row, set by fi_campaign.py)
                      or +FI_CASE=<name> (a directed case below, which also
@@ -24,6 +27,9 @@
   fi_seu_entry_test  SEU entry check against a fault-free run (06 M4 item 2),
                      incl. the Q_buf-net-write negative control
   fi_set_pair_test   SET release and phase/width check (06 M4 items 3, 4)
+  fi_rvv_corrected_test  RVV DMR positive control on the production FT
+                     netlist (06 M5): a real SEU -> mismatch -> replay ->
+                     corrected, with the event trace of the ROB entry
 
 Each fault in a campaign is its own simulator process (fi_campaign.py), so
 every sample starts from the time-0 state of the compiled model.
@@ -43,38 +49,58 @@ from fi_lib import info, run_trial, write_result
 # +FI_NETLIST=<cfg> from the BUILD target (same model label as vcs_model)
 NETLIST = cocotb.plusargs.get("FI_NETLIST", "")
 assert NETLIST in ("base", "ftprod"), f"+FI_NETLIST={NETLIST!r}"
+# +FI_WORKLOAD=<name>: vme_m4 (06 M4 pilot, default) or a 06 M5 workload of
+# fi_workloads.py (vme_gemm, rvv_mm)
+WORKLOAD = cocotb.plusargs.get("FI_WORKLOAD", "vme_m4")
 
-# Fault-free cycles of the trial workload from the start of execution to
-# io_halted, measured by fi_golden_test on each netlist (06 M4 record). The
-# fault window and the timeout budget derive from these.
-GOLDEN_CYCLES = {"base": 414, "ftprod": 420}
+# Fault-free cycles of each workload from the start of execution to
+# io_halted, measured by fi_golden_test on each netlist (06 M4/M5 records).
+# The fault window and the timeout budget derive from these.
+GOLDEN_CYCLES = {
+    ("vme_m4", "base"): 414,
+    ("vme_m4", "ftprod"): 420,
+    ("vme_gemm", "base"): 1288,
+    ("vme_gemm", "ftprod"): 1400,
+    ("rvv_mm", "base"): 940,
+    ("rvv_mm", "ftprod"): 1053,
+}
 
 
-def _golden(netlist):
-    g = GOLDEN_CYCLES[netlist]
-    assert g, f"GOLDEN_CYCLES[{netlist}] not set"
+def _golden(netlist, workload=None):
+    g = GOLDEN_CYCLES[(workload or WORKLOAD, netlist)]
+    assert g, f"GOLDEN_CYCLES[{workload or WORKLOAD}, {netlist}] not set"
     return g
 
 
 # ---------------------------------------------------------------------------
 @coralflow_test
 async def fi_golden_test(fixture):
-    rec, _ = await run_trial(fixture, dict(fault_id=f"golden-{NETLIST}", netlist=NETLIST,
-                                           fault_model="NONE", cycle=0))
+    tag = NETLIST if WORKLOAD == "vme_m4" else f"{WORKLOAD}-{NETLIST}"
+    rec, _ = await run_trial(fixture, dict(fault_id=f"golden-{tag}", netlist=NETLIST,
+                                           fault_model="NONE", cycle=0),
+                             workload=WORKLOAD, activity=True)
     write_result(rec)
-    info("golden %s: halt after %s cycles (%d run), clock period %s ps (max deviation %s ps), "
-         "simulator precision %s ps, execution start %.3f ns, status %s, polls %d",
-         NETLIST, rec["halt_cycle"], rec["cycles_run"], rec["clock_period_ps"],
-         rec["clock_period_ps_max_dev"], rec["sim_precision_ps"], rec["exec_start_ns"],
-         rec["status_final"], rec["polls"])
+    info("golden %s %s: halt after %s cycles (%d run), clock period %s ps (max deviation %s ps), "
+         "simulator precision %s ps, execution start %.3f ns, status %s, polls %d, "
+         "output mismatches %s, trial wall %.2f s", WORKLOAD, NETLIST, rec["halt_cycle"],
+         rec["cycles_run"], rec["clock_period_ps"], rec["clock_period_ps_max_dev"],
+         rec["sim_precision_ps"], rec["exec_start_ns"], rec["status_final"], rec["polls"],
+         rec.get("output_mismatch"), rec["trial_wall_s"])
+    info("golden %s %s wall: load+setup %.2f s, run %.2f s, rest (status, output read) %.2f s",
+         WORKLOAD, NETLIST, rec["wall_to_exec_s"], rec["wall_run_s"],
+         rec["trial_wall_s"] - rec["wall_to_exec_s"] - rec["wall_run_s"])
+    if rec.get("activity"):
+        for k, v in rec["activity"].items():
+            info("activity %s %s: %s", WORKLOAD, k, json.dumps(v))
     assert rec["category"] == "masked", rec
     assert rec["halted"] and rec["output_match"] and rec["output_mismatch"] == 0, rec
     assert rec["status_final"] == dict(raw=1, halted=1, fault=0, ft_cause=0), rec
     assert rec["first_detect"] is None, rec
     assert rec["corr_vme"] == 0 and rec["corr_rvv"] == 0, rec
     assert rec["corr_monitor"] == (NETLIST == "ftprod"), rec
-    if GOLDEN_CYCLES[NETLIST] is not None:
-        assert rec["cycles_run"] == GOLDEN_CYCLES[NETLIST], (rec["cycles_run"], GOLDEN_CYCLES)
+    if GOLDEN_CYCLES[(WORKLOAD, NETLIST)] is not None:
+        assert rec["cycles_run"] == GOLDEN_CYCLES[(WORKLOAD, NETLIST)], (rec["cycles_run"],
+                                                                         GOLDEN_CYCLES)
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +144,15 @@ DIRECTED = {
                         "detected", True, {}),
     # simulated: the masked fault above with a budget of 200 cycles (< 414)
     "timeout_budget": ("base", _SEU_HOLD, "timeout", False, dict(budget=200)),
+    # real (06 M5, rvv_mm workload): the RVV DMR positive control found by
+    # fi_rvv_corrected_test -- the registered partial product of MAC 0 holds
+    # one copy of ROB entry 13; the copies disagree, both are replayed
+    "corrected_rvv_mac": ("ftprod", dict(fault_model="SEU", pin="Q_buf", cycle=281,
+                                         instance="core/rvvCore/rvvCoreWrapper/core/backend/"
+                                         "u_mulmac/INST_MAC_0__u_mac/cnt_tiles_0__cnt_src0_axis_0"
+                                         "__cnt_src1_axis_0__u_mul8_delay/q_reg_0_",
+                                         workload="rvv_mm"),
+                          "corrected", False, {}),
     # simulated: an instance that does not exist (handle lookup fails)
     "sim_fail_no_instance": ("base", dict(_SEU_HOLD, instance=f"{_ADDER}/no_such_cell"),
                              "sim_fail", False, {}),
@@ -133,17 +168,19 @@ async def fi_trial_test(fixture):
     if case:
         netlist, spec, expect, expect_both, extra = DIRECTED[case]
         assert netlist == NETLIST, f"{case} is a {netlist} case, this is {NETLIST}"
+        assert spec.get("workload", "vme_m4") == WORKLOAD, (case, WORKLOAD)
         spec = dict(spec, fault_id=f"directed-{case}", netlist=NETLIST)
         simulate = extra.get("simulate")
         budget = extra.get("budget")
     else:
         spec = json.loads(os.environ["FI_FAULT"])
         assert spec["netlist"] == NETLIST, (spec["netlist"], NETLIST)
+        assert (spec.get("workload") or "vme_m4") == WORKLOAD, (spec.get("workload"), WORKLOAD)
     golden = int(spec.get("window_cycles") or _golden(NETLIST))
     if spec.get("window_cycles"):
         assert golden == _golden(NETLIST), (golden, GOLDEN_CYCLES)
     rec, _ = await run_trial(fixture, spec, golden_cycles=golden, budget=budget,
-                             simulate=simulate)
+                             simulate=simulate, workload=WORKLOAD)
     rec["directed_case"] = case
     rec["simulate"] = simulate
     write_result(rec)
@@ -386,6 +423,179 @@ async def fi_set_pair_test(fixture):
     assert _col(tc, names, b, "Q")[c + 1] == 1 - rq[c + 1]
     assert _col(tc, names, b, "D")[c + 1] == 1 - rq[c + 1]   # sampled while forced
     info("SET cover: flop captured the forced value at edge %d", c + 1)
+
+
+# ---------------------------------------------------------------------------
+# 06 M5: RVV correction path, directed positive control (production FT)
+# ---------------------------------------------------------------------------
+# rvv_backend_ft keeps the first result of a DMR entry, compares the second
+# with it and, on mismatch, re-issues both copies (RTL directed design:
+# RVV_FT_INJECT_ON corrupts one compared result at the u_ft input). Here the
+# corruption is a real SEU in the MUL/MAC unit (vwmacc is on the DMR
+# whitelist): bit 0 of the registered 8x8 partial product of byte 0 x byte 0
+# (u_mul8_delay of tile 0), flipped while the stage register holds a valid
+# uop (u_valid_delay). Only one copy is in the register at that time, so the
+# two copies disagree. (The ALU's stage-1 register is never loaded by this
+# program: its vwadd/vmv results leave the unit from stage 0.)
+MAC_UNITS = ("INST_MAC_0__u_mac", "INST_MAC_1__u_mac")
+MAC_BIT = "cnt_tiles_0__cnt_src0_axis_0__cnt_src1_axis_0__u_mul8_delay/q_reg_0_"
+FT_PORTS, FT_PW = 4, 261          # res_arb2ft: NUM_SMPORT x $bits(PU2ROB_t) (TB_SUPPORT)
+FT_WDATA0, FT_ROB = 97, 225       # PU2ROB_t bit offsets of w_data[0] and rob_entry[3:0]
+
+
+def _mac_probes(dut):
+    names, handles = [], []
+    for u in MAC_UNITS:
+        base = f"{fi_lib.BE}/u_mulmac/{u}"
+        for n, path in (("valid", "u_valid_delay/q_reg"), ("wd0", MAC_BIT),
+                        *((f"rob{i}", f"u_rob_entry_delay/q_reg_{i}_") for i in range(4))):
+            names.append((u, n))
+            handles.append(fi_lib.hpath(dut, f"{base}/{path}").Q_buf)
+    ft = fi_lib.hpath(dut, f"{fi_lib.BE}/u_ft")
+    for n in ("res_valid_arb2ft", "res_arb2ft", "res_valid_ft2rob", "res_ft2rob"):
+        names.append(("u_ft", n))
+        handles.append(ft._id(n, extended=False))
+    return names, handles
+
+
+def _ft_entry_probes(dut, e):
+    names, handles = [], []
+    ft = fi_lib.hpath(dut, f"{fi_lib.BE}/u_ft")
+    for n, cells in (("vld", [f"vld_reg_{e}_"]), ("have", [f"have_reg_{e}_"]),
+                     ("pend", [f"pend_reg_{e}__{b}_" for b in range(2)]),
+                     ("retry", [f"retry_reg_{e}__{b}_" for b in range(2)])):
+        for b, c in enumerate(cells):
+            names.append((f"e{e}", f"{n}{b}"))
+            handles.append(ft._id(c, extended=False).Q_buf)
+    return names, handles
+
+
+def _vec_bit(s, i):
+    """Bit i (LSB = 0) of a vector value string (MSB first)."""
+    return s[len(s) - 1 - i] if isinstance(s, str) and len(s) > i else "?"
+
+
+def _ft_port_events(s_valid, s_data):
+    """(port, rob_entry, w_data[0]) of every valid result on a u_ft port bus."""
+    out = []
+    for j in range(FT_PORTS):
+        if _vec_bit(s_valid, j) == "1":
+            rob = "".join(_vec_bit(s_data, j * FT_PW + FT_ROB + i) for i in range(3, -1, -1))
+            out.append((j, int(rob, 2) if set(rob) <= {"0", "1"} else rob,
+                        _vec_bit(s_data, j * FT_PW + FT_WDATA0)))
+    return out
+
+
+@coralflow_test
+async def fi_rvv_corrected_test(fixture):
+    """RVV DMR correction on the frozen production FT netlist, rvv_mm
+    workload: one real SEU in a MUL/MAC pipeline register, a mismatch at the
+    u_ft compare, both copies replayed, output equal to the reference,
+    category corrected. Prints the event trace of the hit ROB entry.
+
+    Candidates: cycles in the middle of the window where a MAC stage
+    register holds a valid uop; tried in order (at most MAX_TRIES)
+    until one is corrected. For a candidate that is not, the record says
+    which step failed: the corrupted copy never reached the u_ft compare
+    (the bit was masked inside the unit, e.g. a tail element), no replay
+    (retry did not count up), or the monitor missed a replay it should
+    have seen."""
+    assert NETLIST == "ftprod" and WORKLOAD == "rvv_mm", (NETLIST, WORKLOAD)
+    MAX_TRIES = 6
+    dut = fixture.core_mini_axi.dut
+    g = _golden(NETLIST)
+    names, probes = _mac_probes(dut)
+    for e in range(fi_lib.RVV_ROB):
+        en, eh = _ft_entry_probes(dut, e)
+        names += en
+        probes += eh
+    ref, rt = await run_trial(fixture, dict(fault_id="rvvcorr-ref", netlist=NETLIST,
+                                            fault_model="NONE", cycle=0, workload=WORKLOAD),
+                              golden_cycles=g, probes=probes, workload=WORKLOAD)
+    assert ref["category"] == "masked" and ref["cycles_run"] == g, ref
+    tr = rt["trace"]
+
+    def col(t, key):
+        i = names.index(key)
+        return [row[i] for row in t]
+
+    def val2(t, e, n, k):
+        b0, b1 = col(t, (f"e{e}", f"{n}0"))[k], col(t, (f"e{e}", f"{n}1"))[k]
+        return b0 + 2 * b1 if b0 in (0, 1) and b1 in (0, 1) else "x"
+
+    def to_ft(t, k, e):
+        return [x for x in _ft_port_events(col(t, ("u_ft", "res_valid_arb2ft"))[k],
+                                           col(t, ("u_ft", "res_arb2ft"))[k]) if x[1] == e]
+
+    for key in names[:len(MAC_UNITS) * 6]:
+        v = col(tr, key)
+        info("RVV corrected probe %s: ones %d, zeros %d, other %d", key, v.count(1), v.count(0),
+             len(v) - v.count(1) - v.count(0))
+    cands = []
+    for c in range(g // 4, 3 * g // 4):
+        for u in MAC_UNITS:
+            if col(tr, (u, "valid"))[c] == 1:
+                rob = [col(tr, (u, f"rob{i}"))[c] for i in range(4)]
+                if all(b in (0, 1) for b in rob):
+                    cands.append((u, c, sum(b << i for i, b in enumerate(rob))))
+    info("RVV corrected: %d candidate (unit, cycle, rob_entry) in cycles %d..%d; first %s",
+         len(cands), g // 4, 3 * g // 4, cands[:MAX_TRIES])
+    assert cands, "no valid MAC stage uop in the middle of the window"
+    tries = []
+    for n, (u, c, e) in enumerate(cands[:MAX_TRIES]):
+        inst = f"{fi_lib.BE}/u_mulmac/{u}/{MAC_BIT}"
+        spec = dict(fault_id=f"rvvcorr-seu-{n}", netlist=NETLIST, fault_model="SEU",
+                    instance=inst, pin="Q_buf", cycle=c, window_cycles=g, workload=WORKLOAD)
+        rec, it = await run_trial(fixture, spec, golden_cycles=g, probes=probes,
+                                  workload=WORKLOAD)
+        ti = it["trace"]
+        span = range(max(c - 1, 0), min(len(ti), len(tr), c + 80))
+        # step 1: did the u_ft input for entry e carry a different w_data[0]?
+        diff_in = [k for k in span if to_ft(ti, k, e) != to_ft(tr, k, e)]
+        # step 2: did entry e's retry count up (mismatch -> replay)?
+        retry_up = [k for k in span if k > 0 and val2(ti, e, "retry", k) not in ("x",)
+                    and val2(ti, e, "retry", k - 1) not in ("x",)
+                    and val2(ti, e, "retry", k) == val2(ti, e, "retry", k - 1) + 1]
+        diag = dict(candidate=n, unit=u, cycle=c, rob_entry=e, category=rec["category"],
+                    corrupted_result_at_u_ft=diff_in[:4], retry_up_cycles=retry_up,
+                    monitor_rvv=rec["corr_events"]["rvv"], output_match=rec["output_match"],
+                    status=rec["status_final"], halt_cycle=rec["halt_cycle"])
+        diag["step_failed"] = (None if rec["category"] == "corrected" else
+                               "fault did not reach the u_ft compare" if not diff_in else
+                               "no replay (retry did not count up)" if not retry_up else
+                               "monitor missed the replay" if not rec["corr_rvv"] else
+                               "other: " + rec["category"])
+        info("RVV corrected try %d: %s", n, json.dumps(diag, default=str))
+        tries.append(diag)
+        write_result(dict(rec, diag=diag), f"rvvcorr-seu-{n}")
+        if rec["category"] != "corrected":
+            continue
+        events = []
+        for k in span:
+            row = dict(cycle=k, vld=col(ti, (f"e{e}", "vld0"))[k],
+                       have=col(ti, (f"e{e}", "have0"))[k], pend=val2(ti, e, "pend", k),
+                       retry=val2(ti, e, "retry", k), mac_bit=col(ti, (u, "wd0"))[k],
+                       mac_bit_ref=col(tr, (u, "wd0"))[k], to_ft=to_ft(ti, k, e),
+                       to_ft_ref=to_ft(tr, k, e),
+                       to_rob=[x for x in _ft_port_events(
+                           col(ti, ("u_ft", "res_valid_ft2rob"))[k],
+                           col(ti, ("u_ft", "res_ft2rob"))[k]) if x[1] == e])
+            events.append(row)
+            if k > c + 1 and row["vld"] == 0 and events[-2]["vld"] == 1:
+                break
+        for row in events:
+            info("RVV corrected trace: %s", json.dumps(row))
+        write_result(dict(rec, diag=diag, event_trace=events, tries=tries), "rvvcorr-seu")
+        info("RVV corrected: injected %s at cycle %d (%s), Q_buf %s -> %s; category %s, "
+             "corr_rvv %s %s, output_match %s, status %s, halt cycle %s (fault-free %s)", inst,
+             c, rec.get("inj_method"), rec["inj_pre"]["q_buf"], rec["inj_post"]["q_buf"],
+             rec["category"], rec["corr_rvv"], rec["corr_events"]["rvv"], rec["output_match"],
+             rec["status_final"], rec["halt_cycle"], ref["halt_cycle"])
+        assert rec["inject_effective"] and rec["seu_natural_ok"], rec
+        assert any(ev[1] == e for ev in rec["corr_events"]["rvv"]), rec["corr_events"]
+        assert rec["output_match"] and rec["first_detect"] is None, rec
+        return
+    raise AssertionError(f"no candidate corrected in {MAX_TRIES} tries: {tries}")
 
 
 if __name__ == "__main__":

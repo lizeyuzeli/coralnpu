@@ -40,6 +40,7 @@ load("@coralnpu_hw//third_party/python:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("//rules:coco_tb.bzl", "vcs_cocotb_model")
 load("//rules:coralflow_test.bzl", "coralflow_test")
+load("//rules:coralnpu_v2.bzl", "coralnpu_v2_binary")
 load("//tests/cocotb:build_defs.bzl", "VCS_BUILD_ARGS")
 
 TSMC12_STD_CELLS_V = "/home/tools/tech_lib/tsmc12/std/tcbn12ffcllbwp6t16p96cpd_120a/tcbn12ffcllbwp6t16p96cpd_120a_vlg/TSMCHOME/digital/Front_End/verilog/tcbn12ffcllbwp6t16p96cpd_120a/tcbn12ffcllbwp6t16p96cpd.v"
@@ -142,6 +143,23 @@ coralflow_test(
 FI_DATA = GLS_DATA + [
     "fi_classify.py",
     "fi_lib.py",
+    "fi_workloads.py",
+]
+
+# 06 M5 workloads (fi_workloads.py).
+# vme_gemm: VME INT8 GEMM built from the official vme_matmul_test.cc
+# instructions (vme_gemm_int8.cc). rvv_mm: the official RVV INT8 matmul
+# program (//tests/cocotb/rvv/ml_ops:rvv_matmul, default 8 KB ITCM / 32 KB
+# DTCM, the memory of VmeCoreMiniAxi).
+coralnpu_v2_binary(
+    name = "vme_gemm_int8",
+    srcs = ["vme_gemm_int8.cc"],
+    hdrs = ["//tests/cocotb/vme_test:vme_test_utils.h"],
+)
+
+M5_WORKLOAD_DATA = [
+    ":vme_gemm_int8",
+    "//tests/cocotb/rvv/ml_ops:rvv_matmul",
 ]
 
 [coralflow_test(
@@ -182,32 +200,36 @@ FI_DATA = GLS_DATA + [
 # Directed classifier cases (fi_trial.py DIRECTED), one simulator process
 # each; every target passes only if the trial lands in the expected category.
 FI_CASES = {
-    "inject_fail_noop": "base",
-    "masked_seu_hold": "base",
-    "masked_set_between": "base",
-    "sdc_set_cover": "base",
-    "corrected_set_cover": "ftprod",
-    "detected_rs_tag": "ftprod",
-    "timeout_budget": "base",
-    "sim_fail_no_instance": "base",
+    # case: (netlist, workload)
+    "inject_fail_noop": ("base", "vme_m4"),
+    "masked_seu_hold": ("base", "vme_m4"),
+    "masked_set_between": ("base", "vme_m4"),
+    "sdc_set_cover": ("base", "vme_m4"),
+    "corrected_set_cover": ("ftprod", "vme_m4"),
+    "detected_rs_tag": ("ftprod", "vme_m4"),
+    "timeout_budget": ("base", "vme_m4"),
+    "sim_fail_no_instance": ("base", "vme_m4"),
+    # 06 M5: RVV DMR mismatch and replay (fi_rvv_corrected_test's fault)
+    "corrected_rvv_mac": ("ftprod", "rvv_mm"),
 }
 
 [coralflow_test(
     name = "fi_case_" + case,
     size = "enormous",
     srcs = ["fi_trial.py"],
-    data = FI_DATA,
+    data = FI_DATA + M5_WORKLOAD_DATA,
     hdl_toplevel = "VmeCoreMiniAxi",
     tags = ["manual"],
     targets = ["vcs"],
     test_args = GLS_TEST_ARGS + [
         "+FI_CASE=" + case,
         "+FI_NETLIST=" + cfg,
+        "+FI_WORKLOAD=" + wl,
     ],
     testcases = ["fi_trial_test"],
     vcs_model = ":vme_gls_{}_model".format(cfg),
     deps = GLS_DEPS,
-) for case, cfg in FI_CASES.items()]
+) for case, (cfg, wl) in FI_CASES.items()]
 
 # The classification rules on constructed records (no simulator).
 py_test(
@@ -259,3 +281,106 @@ FI_PILOT = {
     tags = ["manual"],
     tools = [":fault_sampler"],
 ) for cfg, (seed, n, w) in FI_PILOT.items()]
+
+# ---------------------------------------------------------------------------
+# 06 M5: golden, trial runners and sizing of the two workloads
+# ---------------------------------------------------------------------------
+M5_WORKLOADS = ("vme_gemm", "rvv_mm")
+
+# fi_golden_<wl>_<cfg>: fault-free run with execution-unit activity counters;
+# fi_trial_<wl>_<cfg>: one fault from $FI_FAULT (fi_campaign.py runner).
+# Same VCS models as M4 (compiled once, not rebuilt for new programs).
+[coralflow_test(
+    name = "fi_{}_{}_{}".format(kind, wl, cfg),
+    size = "enormous",
+    srcs = ["fi_trial.py"],
+    data = FI_DATA + M5_WORKLOAD_DATA,
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    targets = ["vcs"],
+    test_args = GLS_TEST_ARGS + [
+        "+FI_NETLIST=" + cfg,
+        "+FI_WORKLOAD=" + wl,
+    ],
+    testcases = [testcase],
+    vcs_model = ":vme_gls_{}_model".format(cfg),
+    deps = GLS_DEPS,
+) for wl in M5_WORKLOADS for cfg in ("base", "ftprod") for kind, testcase in (
+    ("golden", "fi_golden_test"),
+    ("trial", "fi_trial_test"),
+)]
+
+# RTL sizing: every candidate shape on the RTL models (plain / production
+# FT), compared with the numpy reference; prints cycles and the ELF map.
+[coralflow_test(
+    name = "fi_workload_scan_" + cfg,
+    size = "large",
+    srcs = ["fi_workload_scan.py"],
+    data = M5_WORKLOAD_DATA + ["fi_workloads.py"],
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    targets = ["verilator"],
+    testcases = ["fi_workload_scan_test"],
+    verilator_model = model,
+    deps = GLS_DEPS + [requirement("pyelftools")],
+) for cfg, model in (
+    ("base", "//tests/cocotb:vme_core_mini_axi_model"),
+    ("ftprod", "//tests/cocotb:vme_core_mini_axi_ft_prod_model"),
+)]
+
+# RVV correction path, directed positive control on the production FT
+# netlist (fi_trial.py fi_rvv_corrected_test): a real SEU in an ALU result
+# register -> DMR mismatch -> both copies replayed -> corrected.
+coralflow_test(
+    name = "fi_rvvcorr_ftprod",
+    size = "enormous",
+    srcs = ["fi_trial.py"],
+    data = FI_DATA + M5_WORKLOAD_DATA,
+    hdl_toplevel = "VmeCoreMiniAxi",
+    tags = ["manual"],
+    targets = ["vcs"],
+    test_args = GLS_TEST_ARGS + [
+        "+FI_NETLIST=ftprod",
+        "+FI_WORKLOAD=rvv_mm",
+    ],
+    testcases = ["fi_rvv_corrected_test"],
+    vcs_model = ":vme_gls_ftprod_model",
+    deps = GLS_DEPS,
+)
+
+# M5 trial lists (fixed seed, a few per stratum): batch entry, classification
+# and throughput of both workloads on both netlists. --strata m5: the M4
+# domains, with other and ft_self drawn as sub-strata (fault_sampler.py).
+# window = fault-free cycles of fi_golden_<wl>_<cfg>.
+FI_M5_TRIAL = {
+    # (workload, cfg): (seed, faults per stratum, window cycles)
+    ("vme_gemm", "base"): (605, 2, 1288),
+    ("vme_gemm", "ftprod"): (605, 2, 1400),
+    ("rvv_mm", "base"): (605, 2, 940),
+    ("rvv_mm", "ftprod"): (605, 2, 1053),
+}
+
+[genrule(
+    name = "fi_m5trial_faults_{}_{}".format(wl, cfg),
+    srcs = ["//synthesis/vme_core_mini/tsmc12_ft:frozen/VmeCoreMiniAxi_{}_b2f62229.v".format(cfg)],
+    outs = [
+        "fi_m5trial_faults_{}_{}.csv".format(wl, cfg),
+        "fi_m5trial_universe_{}_{}.csv".format(wl, cfg),
+        "fi_m5trial_summary_{}_{}.json".format(wl, cfg),
+    ],
+    cmd = ("$(location :fault_sampler) --netlist $< --liberty {lib} --cfg {cfg} " +
+           "--workload {wl} --strata m5 --seed {seed} --per-stratum {n} " +
+           "--window-cycles {w} --clock-ps 1250 --set-width-ps 100,500 " +
+           "--out-faults $(location fi_m5trial_faults_{wl}_{cfg}.csv) " +
+           "--out-universe $(location fi_m5trial_universe_{wl}_{cfg}.csv) " +
+           "> $(location fi_m5trial_summary_{wl}_{cfg}.json)").format(
+        cfg = cfg,
+        lib = TSMC12_STD_CELLS_LIB,
+        n = n,
+        seed = seed,
+        w = w,
+        wl = wl,
+    ),
+    tags = ["manual"],
+    tools = [":fault_sampler"],
+) for (wl, cfg), (seed, n, w) in FI_M5_TRIAL.items()]
