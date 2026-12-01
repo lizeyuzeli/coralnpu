@@ -303,6 +303,31 @@ def split_zvt_mt(mods, lib):
     return read, set(own) - read, len(out_bits)
 
 
+# Sampling strata (06 M5 option --strata m5). The domain of every cell is
+# unchanged; two domains are drawn as sub-strata so the VME and RVV totals can
+# be composed with their own sample counts:
+#   other    -> other/vme_ctrl (VME control under B/vme outside zvtPeArray and
+#               zvtMt) and other/rest
+#   ft_self  -> ft_self/vme (zvt_ft, RS parity storage) and ft_self/rvv
+#               (rvv_backend_ft, the ft_cause latch)
+# --strata domain (M4) draws per domain.
+M5_SUBSTRATA = {
+    ("other", "vme_ctrl"): "other/vme_ctrl",
+    ("ft_self", "zvt_ft"): "ft_self/vme",
+    ("ft_self", "zvt_rs_par_mem"): "ft_self/vme",
+    ("ft_self", "rvv_backend_ft"): "ft_self/rvv",
+    ("ft_self", "ft_cause"): "ft_self/rvv",
+}
+
+
+def stratum_of(dom, sub, mode):
+    if mode == "domain":
+        return dom
+    if (dom, sub) in M5_SUBSTRATA:
+        return M5_SUBSTRATA[(dom, sub)]
+    return dom + "/rest" if dom in ("other",) else dom
+
+
 def domain_of(path, zvt_read):
     for dom, sub, prefix in PATH_RULES:
         if path.startswith(prefix):
@@ -348,6 +373,10 @@ def main(argv=None):
     ap.add_argument("--clock-ps", type=int, required=True,
                     help="simulation clock period measured in the testbench")
     ap.add_argument("--set-width-ps", default="100,500", help="min,max SET width")
+    ap.add_argument("--workload", default="vme_m4",
+                    help="workload the window belongs to (vme_m4, vme_gemm, rvv_mm)")
+    ap.add_argument("--strata", choices=("domain", "m5"), default="domain",
+                    help="sampling strata: per domain (M4) or the M5 sub-strata")
     ap.add_argument("--candidates-tsv", default=None,
                     help="DC FI candidate table, for a cross-check only")
     ap.add_argument("--out-faults", required=True)
@@ -370,7 +399,7 @@ def main(argv=None):
     zvt_read, zvt_write, n_rd_bits = split_zvt_mt(mods, lib)
 
     # universe
-    strata = defaultdict(list)    # (domain, class) -> [(path, ref, area)]
+    strata = defaultdict(list)    # (stratum, class) -> [(path, ref, area)]
     excluded = defaultdict(lambda: [0, 0.0])
     sub_area = defaultdict(lambda: [0, 0.0])
     for path, ref, parent, inst, ct in walk_leaves(mods):
@@ -384,7 +413,7 @@ def main(argv=None):
             continue
         cls = "seq" if cell.kind == "ff" else "comb"
         dom, sub = domain_of(path, zvt_read)
-        strata[(dom, cls)].append((path, ref, cell.area))
+        strata[(stratum_of(dom, sub, args.strata), cls)].append((path, ref, cell.area))
         sub_area[(dom, sub, cls)][0] += 1
         sub_area[(dom, sub, cls)][1] += cell.area
     for k in strata:
@@ -416,9 +445,10 @@ def main(argv=None):
     rng = np.random.default_rng(args.seed)
     wmin, wmax = (int(x) for x in args.set_width_ps.split(","))
     faults = []
-    for dom in DOMAIN_KEYS:
+    keys = sorted({k for k, _ in strata}, key=lambda k: (DOMAIN_KEYS.index(k.split("/")[0]), k))
+    for stratum in keys:
         for cls, model in (("seq", "SEU"), ("comb", "SET")):
-            cells = strata.get((dom, cls))
+            cells = strata.get((stratum, cls))
             if not cells:
                 continue
             area = np.array([a for _, _, a in cells])
@@ -435,14 +465,22 @@ def main(argv=None):
                     pin = outs[int(rng.integers(len(outs)))]
                     off, w = draw_set_timing(rng, args.clock_ps, wmin, wmax)
                     func = lib[ref].outputs[pin] or ""
-                faults.append(dict(
-                    fault_id=f"{args.cfg}-s{args.seed}-{len(faults):04d}",
+                dom, sub = domain_of(path, zvt_read)
+                row = dict(
+                    fault_id=(f"{args.cfg}-s{args.seed}-{len(faults):04d}"
+                              if args.workload == "vme_m4" else
+                              f"{args.workload}-{args.cfg}-s{args.seed}-{len(faults):04d}"),
                     netlist=args.cfg, netlist_sha256=sha, seed=args.seed,
-                    domain=dom, subdomain=domain_of(path, zvt_read)[1],
+                    domain=dom, subdomain=sub,
                     cell_class=cls, fault_model=model, instance=path, cell_ref=ref,
                     cell_area=a, pin=pin, pin_function=func, u_time=f"{u:.6f}", cycle=cyc,
                     window_cycles=args.window_cycles, clock_ps=args.clock_ps,
-                    set_offset_ps=off, set_width_ps=w))
+                    set_offset_ps=off, set_width_ps=w)
+                if args.strata != "domain" or args.workload != "vme_m4":
+                    # M5 columns; M4 lists keep their original columns
+                    row.update(workload=args.workload, stratum=stratum,
+                               stratum_cells=len(cells), stratum_area=round(float(area.sum()), 3))
+                faults.append(row)
 
     fields = list(faults[0].keys()) if faults else []
     with open(args.out_faults, "w", newline="") as fh:
@@ -461,6 +499,7 @@ def main(argv=None):
     summary = dict(
         netlist=args.netlist, cfg=args.cfg, sha256=sha, liberty=args.liberty,
         seed=args.seed, per_stratum=args.per_stratum, window_cycles=args.window_cycles,
+        workload=args.workload, strata_mode=args.strata,
         clock_ps=args.clock_ps, set_width_ps=[wmin, wmax], n_faults=len(faults),
         modules=len(mods), lib_cells=len(lib), non_liberty_refs=nonlib,
         zvt_mt_split=dict(read_cells=len(zvt_read), write_cells=len(zvt_write),

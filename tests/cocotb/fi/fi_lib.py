@@ -11,11 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""One gate-level fault trial on a frozen 06 netlist (06 M4).
+"""One gate-level fault trial on a frozen 06 netlist (06 M4, M5).
 
-A trial runs the first case of the official vme_matmul_int8_test
-(vtmmu mt0, 16x16, tk=3, vtzero init, operands from its rng seed 42) with
-the official code unchanged; only run_to_halt is replaced:
+Workload vme_m4 (M4 pilot) runs the first case of the official
+vme_matmul_int8_test (vtmmu mt0, 16x16, tk=3, vtzero init, operands from its
+rng seed 42) with the official code unchanged; only run_to_halt is
+replaced. The M5 workloads (fi_workloads.py: vme_gemm, rvv_mm) load their
+program and operands, then run the same loop. Either way:
 
   execute_from(entry)                       cycle 0 = first rising edge after
   | main loop: every rising edge, ReadOnly    the host's start write returns
@@ -27,8 +29,9 @@ the official code unchanged; only run_to_halt is replaced:
   |        edge + offset_ps + width_ps: Release
   | poller: host status word +0x8 over AXI every POLL_CYCLES
   until io_halted or the cycle budget (TIMEOUT_FACTOR x fault-free cycles)
-  then: final status read, mm_out read over AXI, element compare with the
-  official numpy reference.
+  then: final status read, the output buffer read over AXI, element compare
+  with the numpy reference.
+Fault-free runs can also count execution-unit activity (ActivityMonitor).
 
 The host status word is the only detection criterion (fault or nonzero
 ft_cause). Netlist signals are read for injection evidence and FT
@@ -254,6 +257,66 @@ class CorrMonitor:
 
 
 # ---------------------------------------------------------------------------
+# Execution-unit activity (fault-free runs: which unit a workload exercises)
+# ---------------------------------------------------------------------------
+# name: (instance under BE, port[, qualifying ready port]). Ports of the
+# hierarchical instances, present in both netlists.
+ACTIVITY_PORTS = {
+    "vme_pe_cmd_accept": ("vme/zvtPeArray", "peCmdVld", "peCmdRdy"),
+    "vme_pe_busy": ("vme/zvtPeArray", "busy", None),
+    "vme_pe_mt_write": ("vme/zvtPeArray", "writeEn", None),
+    "vme_pe_retire": ("vme/zvtPeArray", "peRtVld", None),
+    "rvv_alu_result": ("u_alu", "result_valid", "result_ready"),
+    "rvv_mul_result": ("u_mulmac", "res_valid_ex2rob", "res_ready_rob2ex"),
+    "rvv_pmtrdt_result": ("u_pmtrdt", "result_valid_ex2rob", "result_ready_rob2ex"),
+    "rvv_lsu_result": ("u_lsu_remap", "result_valid", "result_ready"),
+    "rvv_vrf_write": ("u_vrf", "rt2vrf_wr_valid", None),
+}
+
+
+class ActivityMonitor:
+    """Per port, bit by bit (a netlist port can have undriven bits, which
+    read as z): a bit is an event when it is 1 and its ready bit, where one
+    is given, is 1 too. Kept: cycles with at least one event, events summed
+    over cycles, first and last active cycle, and the bits that were never
+    0/1 (undriven in the netlist)."""
+
+    def __init__(self, dut):
+        self.h = {}
+        for name, (inst, port, rdy) in ACTIVITY_PORTS.items():
+            i = hpath(dut, f"{BE}/{inst}")
+            self.h[name] = (i._id(port, extended=False),
+                            i._id(rdy, extended=False) if rdy else None)
+        self.stats = {n: dict(cycles=0, events=0, first=None, last=None, width=None,
+                              nonbinary_bits=None, valid_cycles=0, valid_events=0,
+                              ready_nonbinary_cycles=0) for n in self.h}
+        self._nb = {n: None for n in self.h}
+
+    def sample(self, cyc):
+        for n, (v, r) in self.h.items():
+            vs = str(v.value)
+            rs = str(r.value) if r is not None else "1" * len(vs)
+            s = self.stats[n]
+            nb = {i for i, c in enumerate(vs) if c not in "01"}
+            self._nb[n] = nb if self._nb[n] is None else (self._nb[n] & nb)
+            hit = sum(1 for a, b in zip(vs, rs) if a == "1" and b == "1")
+            vhit = vs.count("1")
+            if vhit:
+                s["valid_cycles"] += 1
+                s["valid_events"] += vhit
+            if any(c not in "01" for c in rs):
+                s["ready_nonbinary_cycles"] += 1
+            if hit:
+                s["cycles"] += 1
+                s["events"] += hit
+                s["first"] = cyc if s["first"] is None else s["first"]
+                s["last"] = cyc
+            s["width"] = len(vs)
+            # bit positions as LSB = 0 (the string is MSB first)
+            s["nonbinary_bits"] = sorted(len(vs) - 1 - i for i in self._nb[n])
+
+
+# ---------------------------------------------------------------------------
 # Injectors
 # ---------------------------------------------------------------------------
 def _cell_net(cell, *names):
@@ -418,14 +481,17 @@ class _TrialProxy:
 
 class Trial:
 
-    def __init__(self, dut, spec, golden_cycles=None, budget=None, probes=(), simulate=None):
+    def __init__(self, dut, spec, golden_cycles=None, budget=None, probes=(), simulate=None,
+                 activity=False):
         self.dut = dut
+        self.activity = ActivityMonitor(dut) if activity else None
         self.clk = dut.io_aclk
         self.spec = spec
         self.golden_cycles = golden_cycles
         self.budget = budget or (TIMEOUT_FACTOR * golden_cycles if golden_cycles else 20000)
         self.probes = list(probes)
         self.simulate = simulate
+        self.t_created = time.time()
         self.rec = dict(spec)
         self.rec.update(budget_cycles=self.budget, golden_cycles=golden_cycles,
                         timeout_factor=TIMEOUT_FACTOR, poll_cycles=POLL_CYCLES)
@@ -473,7 +539,9 @@ class Trial:
         core = fixture.core_mini_axi
         corr = CorrMonitor(dut)
         rec["corr_monitor"] = corr.ok
+        rec["wall_to_exec_s"] = round(time.time() - self.t_created, 3)
         await core.execute_from(fixture.entry_point)
+        t_exec = time.time()
         self._cyc = 0
         self._stop = False
         rec["polls"] = 0
@@ -494,6 +562,8 @@ class Trial:
             await ReadOnly()
             self._cyc = cyc
             corr.sample(cyc)
+            if self.activity is not None:
+                self.activity.sample(cyc)
             if self.probes:
                 self.trace.append([bit(p) for p in self.probes])
             if bit(dut.io_halted) == 1:
@@ -512,6 +582,7 @@ class Trial:
         rec["halt_cycle"] = cyc if halted else None
         rec["timeout"] = not halted
         rec["cycles_run"] = cyc + 1
+        rec["wall_run_s"] = round(time.time() - t_exec, 3)
         self._stop = True
         await RisingEdge(clk)
         if inj is not None and not inj.done():
@@ -535,17 +606,50 @@ class Trial:
         rec["corr_vme"] = len(corr.vme)
         rec["corr_rvv"] = len(corr.rvv)
         rec["corr_events"] = dict(vme=corr.vme[:16], rvv=corr.rvv[:16])
+        if self.activity is not None:
+            rec["activity"] = self.activity.stats
         info("run ended: halted=%s cycles=%d status=%s first_detect=%s corr vme=%s rvv=%s",
              halted, cyc + 1, st, fd, corr.vme[:4], corr.rvv[:4])
         return cyc + 1
 
 
-async def run_trial(fixture, spec, golden_cycles=None, budget=None, probes=(), simulate=None):
-    """Run one trial; returns the raw record with its category."""
+async def _run_workload(fixture, tr, workload):
+    """06 M5 workloads (fi_workloads.py): load the program and operands over
+    AXI, run, read the output over AXI (bounded: a wedged core cannot answer)
+    and compare it with the numpy reference."""
+    import fi_workloads
+    rec = tr.rec
+    w = fi_workloads.make(workload)
+    rec["workload_case"] = w.describe()
+    await w.load(fixture)
+    await tr.run(fixture)
+    try:
+        actual = await with_timeout(w.read_output(fixture), tr.axi_timeout_ns, "ns")
+    except Exception as e:  # noqa: BLE001 -- core wedged: the output cannot be read
+        rec["output_read"] = False
+        rec["output_note"] = f"{type(e).__name__}: {e}"
+        return
+    rec.update(fi_workloads.compare(actual, w.expected))
+
+
+async def run_trial(fixture, spec, golden_cycles=None, budget=None, probes=(), simulate=None,
+                    workload="vme_m4", activity=False):
+    """Run one trial; returns the raw record with its category.
+
+    workload: vme_m4 (the M4 pilot: first case of the official
+    vme_matmul_int8_test) or a fi_workloads name (vme_gemm, rvv_mm)."""
     t0 = time.time()
     dut = fixture.core_mini_axi.dut
-    tr = Trial(dut, spec, golden_cycles, budget, probes, simulate)
+    tr = Trial(dut, spec, golden_cycles, budget, probes, simulate, activity)
     rec = tr.rec
+    rec["workload"] = workload
+    if workload != "vme_m4":
+        try:
+            await _run_workload(fixture, tr, workload)
+        except Exception as e:  # noqa: BLE001 -- any failure is the sim_fail record
+            rec["sim_error"] = f"{type(e).__name__}: {e}"
+            rec["sim_traceback"] = traceback.format_exc()[-3000:]
+        return _finish(rec, tr, t0)
     vtb = load_vme_bench()
 
     def capture(name, case, actual, expected):
@@ -567,6 +671,10 @@ async def run_trial(fixture, spec, golden_cycles=None, budget=None, probes=(), s
     except Exception as e:  # noqa: BLE001 -- any failure is the sim_fail record
         rec["sim_error"] = f"{type(e).__name__}: {e}"
         rec["sim_traceback"] = traceback.format_exc()[-3000:]
+    return _finish(rec, tr, t0)
+
+
+def _finish(rec, tr, t0):
     rec.setdefault("output_read", False)
     rec.setdefault("output_match", None)
     if rec.get("fault_model", "NONE") == "NONE":
